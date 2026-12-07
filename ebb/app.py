@@ -1,241 +1,234 @@
-"""Synth lab: play the bubble synth live and steer it with sliders.
+"""The river: a slice of stream you can put rocks in and listen to.
 
     python -m ebb
 """
 
 import argparse
+import math
 import time
 
 import dearpygui.dearpygui as dpg
 import numpy as np
 
-from .physics import P_REF, hinze_radius, minnaert_freq
-from .scenes import PRESETS, RockDriver
-from .synth import BubbleSynth
+from .audio import Engine
+from .coupling import Coupling
+from .physics import P_REF
+from .sim import DEFAULT_ROCKS, MAX_ROCKS, RENDER_SCALE, River
+from .ui import Sliders, Spectrogram
 
-FS = 48000
-BLOCK = 1024
-SPEC_W, SPEC_H = 640, 300
-SPEC_FFT = 4096
-SPEC_LO, SPEC_HI = 80.0, 20000.0
-SPEC_FLOOR, SPEC_TOP = -110.0, -35.0  # dBFS shown as black and white
+VIEW_W = 1120  # pixels the slice is drawn across
+STEP = 1 / 240  # s of water per sim step
+MAX_STEPS = 8  # per frame; beyond this the water runs slower than real time
 
-# (key, label, min, max, logarithmic, format)
 SLIDERS = [
-    ("Air", [
-        ("flux", "air entrained", 0.05, 5000, True, "{:.3g} mL/s"),
-        ("dissipation", "turbulence", 0.1, 300, True, "{:.3g} W/kg"),
-        ("a_max", "largest bubbles", 0.3, 30, True, "{:.2g} mm radius"),
-        ("depth", "deepest bubbles", 2, 300, True, "{:.3g} mm"),
-        ("rise", "rise speed", -0.3, 0.5, False, "{:+.2f} m/s"),
-        ("eps", "ring strength", 0.2, 10, True, "{:.2g} %"),
-    ]),
-    ("Rhythm (stand-in for the fluid sim)", [
-        ("sources", "rocks", 1, 8, False, "{:.0f}"),
-        ("speed", "flow speed", 0.1, 3, True, "{:.2g} m/s"),
-        ("pulse", "pulsing", 0, 1, False, "{:.2f}"),
-        ("jitter", "irregularity", 0, 1, False, "{:.2f}"),
-    ]),
-    ("Listener", [
-        ("distance", "distance", 0.2, 20, True, "{:.2g} m"),
-        ("height", "height", 0.05, 3, True, "{:.2g} m"),
+    ("", [
+        ("slope", "bed slope", 0, 10, False, "{:.1f} %"),
+        ("speed", "inflow speed", 0.1, 2, False, "{:.2f} m/s"),
+        ("depth", "water (as an even depth)", 2, 20, False, "{:.0f} cm"),
+        ("rock", "new rock radius", 2, 12, False, "{:.0f} cm"),
+        ("distance", "listener distance", 0.3, 10, True, "{:.2g} m"),
+        ("height", "listener height", 0.1, 3, True, "{:.2g} m"),
         ("gain", "playback gain", -20, 50, False, "{:+.0f} dB"),
     ]),
 ]
-SPECS = {key: spec for _, group in SLIDERS for key, *spec in group}
 
 
-def to_slider(key, value):
-    _, lo, hi, log, _ = SPECS[key]
-    value = min(max(value, lo), hi)
-    return np.log(value / lo) / np.log(hi / lo) if log else (value - lo) / (hi - lo)
+class App:
+    def __init__(self, arch=None):
+        # Slope in percent, depth and rock radius in centimetres, the rest SI.
+        self.params = dict(
+            slope=2.0, speed=0.5, depth=8.0, rock=5.0, distance=1.5, height=1.0, gain=14.0
+        )
+        self.river = River(arch=arch)
+        self.coupling = Coupling(self.river)
+        self.apply_params()
+        self.river.set_rocks(DEFAULT_ROCKS)
+        self.river.reset()
 
+        self.engine = Engine()
+        self.spectrogram = Spectrogram(self.engine)
+        self.sliders = Sliders(SLIDERS, self.on_slider)
 
-def from_slider(key, pos):
-    _, lo, hi, log, _ = SPECS[key]
-    value = lo * (hi / lo) ** pos if log else lo + pos * (hi - lo)
-    return round(value) if key == "sources" else value
+        self.view_h = round(VIEW_W * self.river.nz / self.river.nx)
+        first = self.river.draw()
+        self.picture = np.ones(first.shape[:2] + (4,), dtype=np.float32)
+        self.picture[..., :3] = first
+        self.grabbed = None  # index of the rock being dragged
+        self.was_down = False
+        self.was_right = False
+        self.last = time.perf_counter()
+        self.owed = 0.0  # seconds of water still to simulate
+        self.pace = 1.0  # water seconds per wall-clock second, smoothed
 
-
-class Engine:
-    """Owns the synth. Everything here except `params` is touched only by the audio
-    thread; the GUI swaps in a new params dict and reads the meters."""
-
-    def __init__(self, preset):
-        self.synth = BubbleSynth(FS)
-        self.driver = RockDriver()
-        self.params = dict(PRESETS[preset])
-        self.ring = np.zeros(SPEC_FFT * 2, dtype=np.float32)  # recent output, mono
-        self.ring_pos = 0
-        self.mean_square = 0.0  # Pa^2 at the listener, smoothed
-        self.load = 0.0  # fraction of real time spent synthesising
-        self.underruns = 0
-
-    def render(self, frames):
-        """Next block of playback samples as float32 (frames, 2)."""
-        started = time.perf_counter()
+    def apply_params(self):
         p = self.params
-        self.synth.set_scene(self.driver.step(p, frames / FS))
-        pascals = self.synth.process(frames)
-        out = np.tanh(pascals * 10 ** (p["gain"] / 20)).astype(np.float32)
+        if p["slope"] / 100 != self.river.grade:
+            self.river.set_grade(p["slope"] / 100)
+        self.river.inflow_speed = p["speed"]
+        self.river.water_depth = p["depth"] / 100
+        self.coupling.distance = p["distance"]
+        self.coupling.height = p["height"]
 
-        k = min(1.0, frames / FS / 0.3)
-        self.mean_square += ((pascals**2).sum(axis=1).mean() - self.mean_square) * k
-        idx = (self.ring_pos + np.arange(frames)) % len(self.ring)
-        self.ring[idx] = out.mean(axis=1)
-        self.ring_pos = (self.ring_pos + frames) % len(self.ring)
-        self.load += ((time.perf_counter() - started) / (frames / FS) - self.load) * 0.1
-        return out
-
-    def callback(self, outdata, frames, _time, status):
-        if status.output_underflow:
-            self.underruns += 1
-        outdata[:] = self.render(frames)
-
-    def recent(self, n):
-        idx = (self.ring_pos - n + np.arange(n)) % len(self.ring)
-        return self.ring[idx]
-
-
-def colormap(x):
-    """Black through violet and orange to pale yellow; x in [0, 1] -> RGBA float32."""
-    stops = np.array([0.0, 0.3, 0.6, 0.85, 1.0])
-    colours = np.array([
-        [0.00, 0.00, 0.02],
-        [0.32, 0.07, 0.48],
-        [0.84, 0.27, 0.31],
-        [0.99, 0.65, 0.29],
-        [0.99, 0.98, 0.78],
-    ])
-    rgba = np.ones((len(x), 4), dtype=np.float32)
-    for c in range(3):
-        rgba[:, c] = np.interp(x, stops, colours[:, c])
-    return rgba
-
-
-class Lab:
-    def __init__(self, engine):
-        self.engine = engine
-        self.image = np.zeros((SPEC_H, SPEC_W, 4), dtype=np.float32)
-        self.image[..., 3] = 1
-        self.window = np.hanning(SPEC_FFT).astype(np.float32)
-        freqs = np.fft.rfftfreq(SPEC_FFT, 1 / FS)
-        rows = SPEC_HI * (SPEC_LO / SPEC_HI) ** (np.arange(SPEC_H) / (SPEC_H - 1))  # top = high
-        self.row_bins = np.clip(np.searchsorted(freqs, rows), 1, len(freqs) - 1)
+    # ---- window ----
 
     def build(self):
         with dpg.texture_registry():
-            dpg.add_raw_texture(
-                SPEC_W, SPEC_H, self.image, format=dpg.mvFormat_Float_rgba, tag="spectrogram"
-            )
+            height, width = self.picture.shape[:2]
+            dpg.add_raw_texture(width, height, self.picture, format=dpg.mvFormat_Float_rgba, tag="picture")
+            self.spectrogram.create()
         with dpg.window(tag="main"):
             with dpg.group(horizontal=True):
-                for name, preset in PRESETS.items():
-                    dpg.add_button(label=preset["label"], callback=self.on_preset, user_data=name)
+                dpg.add_button(label="Reset water", callback=lambda: self.river.reset())
+                dpg.add_button(label="Clear rocks", callback=lambda: self.river.set_rocks([]))
+                dpg.add_text("click to add a rock, drag to move it, right-click to remove it.  "
+                             "+ marks the listener",
+                             color=(120, 120, 120))
+            dpg.add_image("picture", width=VIEW_W, height=self.view_h, tag="river")
             dpg.add_spacer(height=6)
             with dpg.group(horizontal=True):
-                with dpg.child_window(width=430, border=False):
-                    for title, group in SLIDERS:
-                        dpg.add_text(title, color=(150, 190, 220))
-                        for key, label, *_ in group:
-                            with dpg.group(horizontal=True):
-                                dpg.add_slider_float(
-                                    tag=f"slider_{key}", min_value=0, max_value=1, width=170,
-                                    format="", callback=self.on_slider, user_data=key,
-                                )
-                                dpg.add_text("", tag=f"value_{key}")
-                        dpg.add_spacer(height=8)
-                with dpg.group():
-                    dpg.add_image("spectrogram")
-                    dpg.add_text(f"{SPEC_LO:.0f} Hz to {SPEC_HI / 1000:.0f} kHz, log scale",
-                                 color=(120, 120, 120))
-                    dpg.add_spacer(height=6)
+                with dpg.child_window(width=430, height=340, border=False):
+                    self.sliders.build()
                     dpg.add_text("", tag="readout")
-        self.show_params()
+                with dpg.group():
+                    self.spectrogram.place()
+        self.sliders.show(self.params)
 
-    def show_params(self):
-        p = self.engine.params
-        for key, (label, _, _, _, fmt) in SPECS.items():
-            dpg.set_value(f"slider_{key}", float(to_slider(key, p[key])))
-            dpg.set_value(f"value_{key}", f"{label}  {fmt.format(p[key])}")
+    def on_slider(self, key, value):
+        self.params = {**self.params, key: value}
+        self.apply_params()
+        self.sliders.show(self.params)
 
-    def on_preset(self, _sender, _value, name):
-        self.engine.params = dict(PRESETS[name])
-        self.show_params()
+    # ---- rocks ----
 
-    def on_slider(self, _sender, pos, key):
-        self.engine.params = {**self.engine.params, key: from_slider(key, pos)}
-        self.show_params()
+    def pointer(self):
+        """Mouse position in the slice, metres from its bottom-left corner, or None."""
+        if not dpg.is_item_hovered("river"):
+            return None
+        mx, my = dpg.get_mouse_pos(local=False)
+        x0, y0 = dpg.get_item_rect_min("river")
+        return (
+            (mx - x0) / VIEW_W * self.river.length,
+            (1 - (my - y0) / self.view_h) * self.river.height,
+        )
+
+    def rock_at(self, x, z):
+        for k, (rx, rz, radius) in enumerate(self.river.rock_circles()):
+            if math.hypot(x - rx, z - rz) < radius:
+                return k
+        return None
+
+    def handle_mouse(self):
+        at = self.pointer()
+        if at is not None:  # rocks are stored by their height above the bed
+            at = (at[0], at[1] - self.river.bed_height(at[0]))
+        down = dpg.is_mouse_button_down(dpg.mvMouseButton_Left)
+        right = dpg.is_mouse_button_down(dpg.mvMouseButton_Right)
+        rocks = list(self.river.rock_list)
+        changed = False
+        if not down:
+            self.grabbed = None
+        elif at is not None:
+            if not self.was_down:
+                self.grabbed = self.rock_at(at[0], at[1] + self.river.bed_height(at[0]))
+                if self.grabbed is None and len(rocks) < MAX_ROCKS:
+                    rocks.append((at[0], at[1], self.params["rock"] / 100))
+                    self.grabbed = len(rocks) - 1
+                    changed = True
+            if self.grabbed is not None and rocks[self.grabbed][:2] != at:
+                rocks[self.grabbed] = (at[0], at[1], rocks[self.grabbed][2])
+                changed = True
+        if right and not self.was_right and at is not None:
+            k = self.rock_at(at[0], at[1] + self.river.bed_height(at[0]))
+            if k is not None:
+                del rocks[k]
+                self.grabbed = None
+                changed = True
+        self.was_down, self.was_right = down, right
+        if changed:
+            self.river.set_rocks(rocks)
+
+    # ---- each frame ----
+
+    def advance(self):
+        """Simulate as much water time as has passed, and hand the result to the synth."""
+        now = time.perf_counter()
+        elapsed = min(now - self.last, 0.25)
+        self.last = now
+        self.owed += elapsed
+        steps = min(int(self.owed / STEP), MAX_STEPS)
+        for _ in range(steps):
+            self.river.step(STEP)
+        self.owed -= steps * STEP
+        if self.owed > STEP:  # fell behind; let the water run slow rather than catch up
+            self.owed = 0.0
+        if elapsed > 0:
+            self.pace += (steps * STEP / elapsed - self.pace) * 0.05
+        if steps:
+            scene, bubbles = self.coupling.update()
+            self.engine.send(scene=scene, bubbles=bubbles, gain=self.params["gain"])
+
+    def mark_listener(self):
+        """Draw a cross where the listener is: above the middle of the slice, at their
+        height over the water. (Their distance is toward you, out of the picture.) If
+        that is above the top of the view, the cross sits at the top under a ^."""
+        river = self.river
+        rows, columns = self.picture.shape[:2]
+        scale = RENDER_SCALE / river.dx  # pixels per metre
+        middle = river.length / 2
+        z = river.bed_height(middle) + river.water_depth + self.params["height"]
+        col = int(middle * scale)
+        row = rows - 1 - int(z * scale)
+        colour = (1.0, 0.85, 0.3)
+        if row < 9:
+            row = 9
+            for k in range(3):  # the ^
+                self.picture[1 + k, [col - k, col + k], :3] = colour
+        self.picture[row, col - 4 : col + 5, :3] = colour
+        self.picture[row - 4 : row + 5, col, :3] = colour
 
     def update(self):
+        self.handle_mouse()
+        self.advance()
+        self.picture[..., :3] = self.river.draw()
+        self.mark_listener()
+        dpg.set_value("picture", self.picture)
         e = self.engine
-        spectrum = np.abs(np.fft.rfft(e.recent(SPEC_FFT) * self.window)) / (SPEC_FFT / 4)
-        level = 20 * np.log10(spectrum[self.row_bins] + 1e-12)
-        self.image[:, :-1] = self.image[:, 1:]
-        self.image[:, -1] = colormap(np.clip((level - SPEC_FLOOR) / (SPEC_TOP - SPEC_FLOOR), 0, 1))
-        dpg.set_value("spectrogram", self.image)
-
-        s = e.synth
-        p = e.params
+        e.poll()
+        self.spectrogram.update()
         spl = 10 * np.log10(max(e.mean_square, 1e-20) / P_REF**2)
-        hinze = hinze_radius(p["dissipation"])
-        if np.isfinite(s.split_radius):
-            paths = (f"bubbles over {s.split_radius * 1e3:.2f} mm ring individually "
-                     f"({s.nv} sounding); smaller ones are summed as noise")
-        else:
-            paths = "all bubbles summed as noise"
         dpg.set_value(
             "readout",
             f"{spl:5.1f} dB SPL at the listener\n"
-            f"{s.bubble_rate:,.0f} bubbles per second\n"
-            f"{paths}\n"
-            f"Hinze radius {hinze * 1e3:.2f} mm, ringing at {minnaert_freq(hinze) / 1e3:.1f} kHz\n"
-            f"largest bubbles ring near {minnaert_freq(p['a_max'] * 1e-3):,.0f} Hz\n"
-            f"synth load {e.load * 100:.0f}%   audio underruns {e.underruns}",
+            f"air entrained {self.coupling.air_flux * 1e6:,.0f} mL/s\n"
+            f"{e.bubble_rate:,.0f} bubbles per second, {e.voices} ringing individually\n"
+            f"water at {self.pace:.2f}x real time   synth load {e.load * 100:.0f}%\n"
+            f"audio underruns {e.underruns}",
         )
 
 
 def main():
-    parser = argparse.ArgumentParser(description="ebb synth lab")
-    parser.add_argument("--preset", default="babble", choices=PRESETS)
+    parser = argparse.ArgumentParser(description="ebb: a slice of stream you can listen to")
+    parser.add_argument("--arch", choices=["gpu", "cpu"], help="where the water is computed")
     parser.add_argument("--mute", action="store_true", help="run without an audio device")
-    parser.add_argument("--frames", type=int, help="exit after this many GUI frames")
+    parser.add_argument("--frames", type=int, help="exit after this many frames")
     args = parser.parse_args()
 
-    engine = Engine(args.preset)
-    lab = Lab(engine)
+    app = App(arch=args.arch)
     dpg.create_context()
-    lab.build()
-    dpg.create_viewport(title="ebb synth lab", width=1130, height=600)
+    app.build()
+    dpg.create_viewport(title="ebb", width=VIEW_W + 30, height=app.view_h + 440)
     dpg.setup_dearpygui()
     dpg.show_viewport()
     dpg.set_primary_window("main", True)
-
-    stream = None
-    if not args.mute:
-        import sounddevice as sd
-
-        stream = sd.OutputStream(
-            samplerate=FS, channels=2, blocksize=BLOCK, dtype="float32",
-            latency="high", callback=engine.callback,
-        )
-        stream.start()
+    app.engine.start(mute=args.mute)
     try:
         frame = 0
-        last = time.perf_counter()
         while dpg.is_dearpygui_running() and (args.frames is None or frame < args.frames):
-            if stream is None:  # keep the synth running so the display still works
-                now = time.perf_counter()
-                while last < now:
-                    engine.render(BLOCK)
-                    last += BLOCK / FS
-            lab.update()
+            app.update()
             dpg.render_dearpygui_frame()
             frame += 1
     finally:
-        if stream is not None:
-            stream.stop()
-            stream.close()
+        app.engine.stop()
         dpg.destroy_context()
 
 

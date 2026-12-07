@@ -3,7 +3,7 @@ name = "ebb"
 version = "0.1.0"
 description = "A toy river you can listen to"
 requires-python = ">=3.10"
-dependencies = ["numpy", "scipy", "sounddevice", "dearpygui"]
+dependencies = ["numpy", "scipy", "sounddevice", "dearpygui", "taichi"]
 
 [project.optional-dependencies]
 dev = ["pytest", "matplotlib"]

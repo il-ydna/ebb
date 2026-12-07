@@ -77,8 +77,9 @@ class BubbleSynth:
         self.target_active = target_active
         self.rng = np.random.default_rng(seed)
 
-        self.listener = None
+        self.listener = (0.0, 0.0, 1.0)
         self._keys = []
+        self._configured = {}  # emitter settings -> tables, so repeats are free
         self._resize(0)
         self.split = CELLS  # cells at or above this index are voiced
         self.dropped = 0
@@ -136,40 +137,52 @@ class BubbleSynth:
         if fresh:
             self._resize(len(scene.emitters) * per)
             self._keys = [None] * len(scene.emitters)
-        moved = scene.listener != self.listener
-        self.listener = scene.listener
+        if scene.listener != self.listener:
+            self.listener = scene.listener
+            self._keys = [None] * len(scene.emitters)
+            self._configured.clear()
         for i, em in enumerate(scene.emitters):
             rows = slice(i * per, (i + 1) * per)
             key = replace(em, flux=0.0)
-            if moved or key != self._keys[i]:
+            if key != self._keys[i]:
                 self._keys[i] = key
-                for j, factor in enumerate(CUTOFF_SPREAD):
-                    self._configure(i * per + j, em, em.a_max * factor)
-                # Equal birth rates across the rows.
-                self.flux_share[rows] = self.mean_volume[rows] / self.mean_volume[rows].sum()
+                tables = self._configured.get(key)
+                if tables is None:
+                    if len(self._configured) > 2000:
+                        self._configured.clear()
+                    tables = self._configured[key] = self._configure(em)
+                (self.mean_volume[rows], self.share[rows], self.power[rows],
+                 self.em[rows], self.eps[rows], self.flux_share[rows]) = tables
             self.flux_target[rows] = em.flux * self.flux_share[rows]
         if fresh:
             self.flux[:] = self.flux_target
 
-    def _configure(self, i, em, a_max):
+    def _geometry(self, x, y):
+        """Distance, sine of the angle from vertical, and left/right gains for a source
+        at (x, y) on the water. Works on arrays."""
         lx, ly, lz = self.listener
-        dx, dy = em.x - lx, em.y - ly
-        flat = np.hypot(dx, dy)
+        dx = x - lx
+        flat = np.hypot(dx, y - ly)
         dist = np.hypot(flat, lz)
-        r = max(0.1, dist)
-        sin_theta = flat / dist if dist > 0 else 0.0
-        pan = PAN_WIDTH * dx / flat if flat > 0 else 0.0
-        gl = np.cos((pan + 1) * np.pi / 4)
-        gr = np.sin((pan + 1) * np.pi / 4)
+        pan = PAN_WIDTH * dx / np.maximum(flat, 1e-9)
+        angle = (pan + 1) * np.pi / 4
+        return np.maximum(0.1, dist), flat / np.maximum(dist, 1e-9), np.cos(angle), np.sin(angle)
 
-        a_max = min(max(a_max, 2 * A_LO), A_HI)
+    def _configure(self, em):
+        """Tables for one emitter: a row per cutoff in CUTOFF_SPREAD."""
+        per = len(CUTOFF_SPREAD)
+        r, sin_theta, gl, gr = self._geometry(em.x, em.y)
         d_min = em.depth_min
         d_max = max(em.depth_max, d_min)
-        dist_a = SizeDist(A_LO, hinze_radius(em.dissipation), a_max)
-        self.mean_volume[i] = dist_a.mean_volume
-        self.share[i] = dist_a.mass(self.edges[:-1], self.edges[1:])
-        self.em[i] = (r, sin_theta, gl, gr, dist_a.a_hinze, a_max, d_min, d_max, em.rise)
-        self.eps[i] = em.eps
+        mean_volume = np.zeros(per)
+        share = np.zeros((per, CELLS))
+        rows = np.zeros((per, 9))
+        for j, factor in enumerate(CUTOFF_SPREAD):
+            a_max = min(max(em.a_max * factor, 2 * A_LO), A_HI)
+            dist = SizeDist(A_LO, hinze_radius(em.dissipation), a_max)
+            mean_volume[j] = dist.mean_volume
+            share[j] = dist.mass(self.edges[:-1], self.edges[1:])
+            rows[j] = (r, sin_theta, gl, gr, dist.a_hinze, a_max, d_min, d_max, em.rise)
 
         # Ring energy of one bubble per cell, A^2 / (4 beta), averaged over excitation
         # strength and over the depth filter.
@@ -179,7 +192,24 @@ class BubbleSynth:
         d0 = np.maximum(d_min, self.a_c)
         d1 = np.maximum(d_max, d0)
         depth = mean_exp(2 * w * sin_theta / C_AIR, d0, d1)
-        self.power[i] = amp * amp * eps2 * depth / (4 * self.beta_c)
+        power = np.tile(amp * amp * eps2 * depth / (4 * self.beta_c), (per, 1))
+        # Equal birth rates across the rows.
+        return mean_volume, share, power, rows, np.full(per, em.eps), mean_volume / mean_volume.sum()
+
+    def add_bubbles(self, x, y, radius, depth, eps, rise=0.25, delay=0.0):
+        """Ring individual bubbles now (or `delay` seconds from now). For air pockets
+        the sim resolves itself. Arguments are arrays of equal length, or scalars."""
+        x, y, radius, depth, eps, rise, delay = np.broadcast_arrays(
+            *(np.atleast_1d(np.asarray(v, dtype=float)) for v in (x, y, radius, depth, eps, rise, delay))
+        )
+        room = self.max_voices - self.nv
+        if len(x) > room:
+            self.dropped += len(x) - room
+            x, y, radius, depth, eps, rise, delay = (v[:room] for v in (x, y, radius, depth, eps, rise, delay))
+        if len(x):
+            r, sin_theta, gl, gr = self._geometry(x, y)
+            self._ring(radius, np.maximum(depth, radius), eps, rise, r, sin_theta, gl, gr,
+                       np.round(delay * self.fs))
 
     # ---- per block ----
 
@@ -200,21 +230,27 @@ class BubbleSynth:
             return
         rng = self.rng
         r, sin_theta, gl, gr, a_hinze, a_max, d_min, d_max, rise = self.em[idx].T
-
         a = sample_radius(self.edges[self.split], a_max, a_hinze, rng.random(m))
         d = np.maximum(a, d_min + rng.random(m) * (d_max - d_min))
+        eps = self.eps[idx] * np.exp(EPS_SIGMA * rng.standard_normal(m))
+        v = rise * (0.5 + rng.random(m))
+        start = rng.integers(0, block, m)  # somewhere in this block
+        self._ring(a, d, eps, v, r, sin_theta, gl, gr, start)
+
+    def _ring(self, a, d, eps, v, r, sin_theta, gl, gr, start):
+        """Add one voice per bubble: radius a at depth d, excited by eps, moving toward
+        the surface at v, heard through the given geometry, starting in `start` samples."""
+        m = len(a)
         f_free = minnaert_freq(a, d)
         f0 = f_free * surface_shift(a, d)
         beta = decay_rate(a, f0)
         life = RING_OUT / beta
         w = 2 * np.pi * f0
-        eps = self.eps[idx] * np.exp(EPS_SIGMA * rng.standard_normal(m))
         amp = 2 * RHO_AIR * eps * a**3 * w * w / r * np.exp(-w / C_AIR * d * sin_theta)
-        amp *= rng.choice((-1.0, 1.0), m)
+        amp = amp * self.rng.choice((-1.0, 1.0), m)
 
         # Pitch glide as the bubble moves toward or away from the surface, linearised
         # over the stretch of the ring during which it is still moving.
-        v = rise * (0.5 + rng.random(m))
         rising = v > 0
         glide = np.where(rising, np.minimum(life, (d - a) / np.where(rising, v, 1.0)), life)
         f1 = np.minimum(f_free * surface_shift(a, d - v * glide), 0.48 * self.fs)
@@ -227,7 +263,7 @@ class BubbleSynth:
         # that starts the ring from zero; this phase makes the two integrate to zero.
         phase = np.arctan2(w, ONSET / w * (beta * beta + w * w) - beta)
 
-        age = -rng.integers(0, block, m).astype(float)  # start somewhere in this block
+        age = -np.asarray(start, dtype=float)
         rows = np.column_stack((age, life, amp, beta, f0, slope, glide, gl, gr, phase))
         rows = rows[f0 < 0.47 * self.fs]
         self.voices[self.nv : self.nv + len(rows)] = rows
@@ -298,8 +334,6 @@ class BubbleSynth:
     def process(self, n):
         """Return the next n samples as an (n, 2) array, in pascals at the listener."""
         out = np.zeros((n, 2))
-        if len(self._keys) == 0:
-            return out
         # Short internal blocks: most rings last a few milliseconds, and a voice costs
         # a full block of samples however briefly it sounds.
         for start in range(0, n, SUB_BLOCK):
