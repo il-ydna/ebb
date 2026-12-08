@@ -11,15 +11,39 @@ listener above the water.
 
 ## Install and run
 
-You need Python 3.10 to 3.13 and a GPU with current drivers (the water runs on CUDA,
-Vulkan or Metal, whichever is there). Nothing else: no compiler, no CUDA toolkit.
+You need Python 3.10 to 3.13 and a GPU with current drivers. The water runs on Metal,
+CUDA or Vulkan, whichever is there; no compiler or CUDA toolkit is needed.
+
+### macOS
+
+Apple silicon or Intel. The Python that comes with macOS is too old, so install one
+first (here with [Homebrew](https://brew.sh)):
 
 ```sh
-pip install https://github.com/il-ydna/ebb/archive/refs/heads/main.zip
-ebb
+brew install python@3.12
+python3.12 -m venv ~/ebb-env
+~/ebb-env/bin/pip install https://github.com/il-ydna/ebb/archive/refs/heads/main.zip
+~/ebb-env/bin/ebb
 ```
 
-On Windows 11, from a fresh machine, in PowerShell:
+### Linux
+
+The sound goes through PortAudio, which has to come from your distribution. On Debian
+or Ubuntu:
+
+```sh
+sudo apt install python3-venv libportaudio2
+python3 -m venv ~/ebb-env
+~/ebb-env/bin/pip install https://github.com/il-ydna/ebb/archive/refs/heads/main.zip
+~/ebb-env/bin/ebb
+```
+
+On Fedora the packages are `python3` and `portaudio`; on Arch, `python` and
+`portaudio`. The GPU needs a working Vulkan driver, or an NVIDIA driver for CUDA.
+
+### Windows
+
+In PowerShell:
 
 ```powershell
 winget install Python.Python.3.12
@@ -28,9 +52,15 @@ py -m pip install https://github.com/il-ydna/ebb/archive/refs/heads/main.zip
 py -m ebb
 ```
 
+### All three
+
 The first start takes a little longer while the water's code is compiled for your GPU.
-`ebb --arch cpu` runs the water on the processor instead, slowly. To update, run the
-`pip install` line again with `--upgrade --force-reinstall --no-deps`.
+If the GPU gives trouble, `--arch vulkan` or `--arch cuda` picks one by name, and
+`--arch cpu` runs the water on the processor instead, slowly. `--mute` runs without a
+sound device.
+
+To update, run the `pip install` line again with `--upgrade --force-reinstall --no-deps`
+added.
 
 ## Work on it
 
