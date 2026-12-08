@@ -20,6 +20,7 @@ VIEW_W = 1120  # pixels the slice is drawn across
 STEP = 1 / 240  # s of water per sim step
 MAX_STEPS = 8  # per frame; beyond this the water runs slower than real time
 ERODE_EVERY = 12  # frames between taking worn-off rock away
+LISTENER_DISTANCE = 0.3  # m from the slice toward the viewer, which the picture cannot show
 
 SLIDERS = [
     ("", [
@@ -30,8 +31,7 @@ SLIDERS = [
         ("erosion", "erosion rate", 0.1, 20, True, "{:.2g}x"),
         ("fine_cap", "largest fine bubble", 1, 40, True, "{:.1f} mm"),
         ("pocket_cap", "largest pocket bubble", 4, 30, False, "{:.0f} mm"),
-        ("distance", "listener distance toward you", 0.3, 10, True, "{:.2g} m"),
-        ("gain", "playback gain", -20, 50, False, "{:+.0f} dB"),
+        ("gain", "playback gain", -40, 30, False, "{:+.0f} dB"),
     ]),
 ]
 
@@ -42,11 +42,12 @@ class App:
         # millimetres, the rest SI.
         self.params = dict(
             slope=2.0, speed=0.5, depth=8.0, brush=3.0, erosion=1.0, fine_cap=8.0, pocket_cap=15.0,
-            distance=1.5, gain=14.0,
+            gain=-2.0,
         )
         self.river = River(arch=arch)
         self.rocks = Rocks(self.river)
-        self.coupling = Coupling(self.river, height=0.3)
+        # The listener stands at the near edge of the slice; drag the + to move them.
+        self.coupling = Coupling(self.river, distance=LISTENER_DISTANCE, height=0.3)
         self.apply_params()
         self.rocks.set_circles(DEFAULT_ROCKS)
         self.river.reset()
@@ -75,7 +76,6 @@ class App:
             self.rocks.update()  # they ride on the bed
         self.river.inflow_speed = p["speed"]
         self.river.water_depth = p["depth"] / 100
-        self.coupling.distance = p["distance"]
         self.river.erosion_rate = p["erosion"]
         self.coupling.fine_cap = p["fine_cap"] / 1000
         self.coupling.pocket_cap = p["pocket_cap"] / 1000
@@ -190,7 +190,7 @@ class App:
 
     def listener(self):
         """Where the listener is in the slice, metres from its bottom-left corner.
-        (Their distance toward you is out of the picture.)"""
+        (They also stand LISTENER_DISTANCE toward you, out of the picture.)"""
         x = self.river.length / 2 + self.coupling.along
         return x, self.water_level(x) + self.coupling.height
 
