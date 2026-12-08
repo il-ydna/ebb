@@ -112,7 +112,9 @@ class App:
             # slice taller or shorter.
             with dpg.drawlist(width=VIEW_W, height=DIVIDER_H, tag="divider"):
                 mid = DIVIDER_H / 2
-                dpg.draw_line((0, mid), (VIEW_W, mid), color=DIVIDER_COLOURS[0], tag="divider line")
+                gap = 22  # pixels the line stops short of the middle, either side of the grip
+                for k, (x0, x1) in enumerate([(0, VIEW_W / 2 - gap), (VIEW_W / 2 + gap, VIEW_W)]):
+                    dpg.draw_line((x0, mid), (x1, mid), color=DIVIDER_COLOURS[0], tag=f"divider line {k}")
                 for k in (-1, 0, 1):
                     dpg.draw_circle((VIEW_W / 2 + 9 * k, mid), 2, color=DIVIDER_COLOURS[0],
                                     fill=DIVIDER_COLOURS[0], tag=f"divider dot {k}")
@@ -161,7 +163,8 @@ class App:
         lit = bool(self.resizing or (over and not down))
         if lit != self.divider_lit:
             self.divider_lit = lit
-            dpg.configure_item("divider line", color=DIVIDER_COLOURS[lit])
+            for k in (0, 1):
+                dpg.configure_item(f"divider line {k}", color=DIVIDER_COLOURS[lit])
             for k in (-1, 0, 1):
                 dpg.configure_item(f"divider dot {k}", color=DIVIDER_COLOURS[lit], fill=DIVIDER_COLOURS[lit])
         if self.resizing:
