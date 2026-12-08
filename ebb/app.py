@@ -27,8 +27,9 @@ MAX_STEP = 1 / 140  # s; the longest step the water stays well-behaved with
 ERODE_EVERY = 12  # frames between taking worn-off rock away
 LISTENER_DISTANCE = 0.3  # m from the slice toward the viewer, which the picture cannot show
 GRAB = 0.03  # m; how near the cursor must be to pick up the listener or an inflow mark
-VIEW_HEIGHTS = (0.4, 0.75)  # m; how short and how tall the slice can be dragged
-PANEL_H = 495  # pixels of window below and around the slice
+VIEW_HEIGHTS = (0.4, 1.0)  # m; how short and how tall the slice can be dragged
+PANEL_H = 495  # pixels of window below and around the slice, as it opens
+PANEL_MIN = 150  # pixels of controls the slice always leaves showing under it
 DIVIDER_H = 11  # pixels; the strip under the slice that resizes it
 DIVIDER_COLOURS = ((90, 90, 90), (200, 200, 200))  # at rest, and under the cursor
 
@@ -66,6 +67,7 @@ class App:
         self.picture = np.ones((tallest, self.river.nx * RENDER_SCALE, 4), dtype=np.float32)
         self.shown = self.river.view_nz * RENDER_SCALE  # rows of the texture in use
         self.resizing = False
+        self.grip = 0.0
         self.divider_lit = False
         self.grabbed = None  # (rock, metres from its centre to the cursor) while dragging
         self.moving_listener = False
@@ -118,12 +120,15 @@ class App:
                 for k in (-1, 0, 1):
                     dpg.draw_circle((VIEW_W / 2 + 9 * k, mid), 2, color=DIVIDER_COLOURS[0],
                                     fill=DIVIDER_COLOURS[0], tag=f"divider dot {k}")
-            with dpg.group(horizontal=True):
-                with dpg.child_window(width=430, height=330, border=False):
-                    self.sliders.build()
-                    dpg.add_text("", tag="readout")
-                with dpg.group():
-                    self.spectrogram.place()
+            # The controls take whatever height the slice leaves, and scroll if that is
+            # not enough for them.
+            with dpg.child_window(border=False, height=-1, tag="panel"):
+                with dpg.group(horizontal=True):
+                    with dpg.child_window(width=430, height=330, border=False):
+                        self.sliders.build()
+                        dpg.add_text("", tag="readout")
+                    with dpg.group():
+                        self.spectrogram.place()
         self.sliders.show(self.params)
 
     def on_erosion(self, _sender, on):
@@ -160,6 +165,9 @@ class App:
         over = -2 <= my - dy0 <= DIVIDER_H + 2 and 0 <= mx - dx0 <= VIEW_W
         if down and not self.was_down and over:
             self.resizing = True
+            self.grip = my - (y0 + self.view_h)  # so the line does not jump to the cursor
+        elif not down and self.river.view_height > self.tallest_view() + 1e-6:
+            self.set_view(self.river.view_height)  # the window was made shorter
         lit = bool(self.resizing or (over and not down))
         if lit != self.divider_lit:
             self.divider_lit = lit
@@ -169,7 +177,7 @@ class App:
                 dpg.configure_item(f"divider dot {k}", color=DIVIDER_COLOURS[lit], fill=DIVIDER_COLOURS[lit])
         if self.resizing:
             if down:
-                self.set_view((my - y0) / VIEW_W * self.river.length)
+                self.set_view((my - self.grip - y0) / VIEW_W * self.river.length)
             self.resizing = down
             self.was_down = down
             return
@@ -249,16 +257,23 @@ class App:
             self.engine.send(scene=scene, bubbles=bubbles, gain=self.params["gain"])
             self.rocks.step(steps * dt, self.coupling.kind)
 
+    def tallest_view(self):
+        """How tall the slice can be, m: as tall as fits in the window with some of the
+        controls still showing, within VIEW_HEIGHTS."""
+        room = dpg.get_viewport_client_height() - dpg.get_item_rect_min("river")[1] - DIVIDER_H - PANEL_MIN
+        fits = room / VIEW_W * self.river.length
+        return min(max(fits, VIEW_HEIGHTS[0]), VIEW_HEIGHTS[1])
+
     def set_view(self, height):
-        """Make the slice this tall, m, and the window to fit."""
+        """Make the slice this tall, m. The window stays as it is: the controls under
+        the slice get what is left of it."""
         river = self.river
-        if not river.set_view(min(max(height, VIEW_HEIGHTS[0]), VIEW_HEIGHTS[1])):
+        if not river.set_view(min(max(height, VIEW_HEIGHTS[0]), self.tallest_view())):
             return
         self.rocks.reframe()
         self.shown = river.view_nz * RENDER_SCALE
         self.view_h = round(VIEW_W * river.view_nz / river.nx)
         dpg.configure_item("river", height=self.view_h, uv_max=(1, self.shown / self.picture.shape[0]))
-        dpg.set_viewport_height(self.view_h + PANEL_H)
 
     def place_inflow(self, mark, z):
         """Move the bottom (0) or top (1) of the inflow pipe to height z. The other end
@@ -319,6 +334,9 @@ class App:
         self.handle_mouse()
         self.advance()
         self.picture[: self.shown, :, :3] = self.river.draw()
+        # The row under the last one shown is blended into the picture's bottom edge
+        # when it is scaled up; keep it the same as the row above.
+        self.picture[self.shown : self.shown + 1] = self.picture[self.shown - 1]
         self.mark_listener()
         self.mark_inflow()
         dpg.set_value("picture", self.picture)
@@ -391,7 +409,8 @@ def main():
         # them on a thread of its own, where they would change the rocks mid-step.
         dpg.configure_app(manual_callback_management=True)
         app.build()
-        dpg.create_viewport(title="ebb", width=VIEW_W + 30, height=app.view_h + PANEL_H)
+        dpg.create_viewport(title="ebb", width=VIEW_W + 30, height=app.view_h + PANEL_H,
+                            y_pos=40, min_width=VIEW_W + 30, min_height=500)
         dpg.setup_dearpygui()
         dpg.show_viewport()
         dpg.set_primary_window("main", True)
