@@ -140,3 +140,19 @@ def test_rising_bubbles_glide_up_in_pitch():
     slopes = synth.voices[: synth.nv, SLOPE]
     assert synth.nv > 0
     assert (slopes >= 0).all() and slopes.max() > 0
+
+
+def test_the_tone_control_lifts_and_cuts_its_three_bands_and_leaves_the_rest():
+    from ebb.audio import FS, tone_filter
+
+    def gain_at(sos, hz):
+        _, h = signal.sosfreqz(sos, worN=[hz], fs=FS)
+        return 20 * np.log10(abs(h[0]))
+
+    assert np.allclose([gain_at(tone_filter(0, 0, 0), f) for f in (50, 1000, 15000)], 0, atol=1e-9)
+    bass = tone_filter(12, 0, 0)
+    assert abs(gain_at(bass, 40) - 12) < 0.5 and abs(gain_at(bass, 5000)) < 0.5
+    mid = tone_filter(0, -9, 0)
+    assert abs(gain_at(mid, 1000) + 9) < 0.1 and abs(gain_at(mid, 40)) < 0.5 and abs(gain_at(mid, 18000)) < 0.5
+    treble = tone_filter(0, 0, -18)
+    assert abs(gain_at(treble, 18000) + 18) < 0.5 and abs(gain_at(treble, 100)) < 0.5

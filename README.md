@@ -91,7 +91,8 @@ python3 -m venv .venv
 
 In the river window: drag to draw a rock, drag a rock to move it, double-click it to
 remove it. Drag the + to move the listener, the two marks on the left edge to set where
-the water comes in, and the line under the picture to make the slice taller.
+the water comes in, and the line under the picture to make the slice taller. The bass,
+mid and treble sliders colour what you hear; the level shown stays the stream's own.
 
 ## Layout
 

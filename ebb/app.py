@@ -41,13 +41,19 @@ SLIDERS = [
         ("erosion", "erosion rate", 0.1, 20, True, "{:.2g}x"),
         ("gain", "volume", -40, 30, False, "{:+.0f} dB"),
     ]),
+    ("tone", [
+        ("bass", "bass", -24, 24, False, "{:+.0f} dB"),
+        ("mid", "mid", -24, 24, False, "{:+.0f} dB"),
+        ("treble", "treble", -24, 24, False, "{:+.0f} dB"),
+    ]),
 ]
 
 
 class App:
     def __init__(self, arch=None):
         # Slope in percent, brush radius in centimetres, the rest SI.
-        self.params = dict(slope=2.0, speed=0.7, brush=6.0, erosion=1.0, gain=-10.0)
+        self.params = dict(slope=2.0, speed=0.7, brush=6.0, erosion=1.0, gain=-10.0,
+                           bass=0.0, mid=0.0, treble=0.0)
         self.river = River(arch=arch, max_height=VIEW_HEIGHTS[1])
         self.rocks = Rocks(self.river)
         # The listener stands at the near edge of the slice; drag the + to move them.
@@ -124,7 +130,7 @@ class App:
             # not enough for them.
             with dpg.child_window(border=False, height=-1, tag="panel"):
                 with dpg.group(horizontal=True):
-                    with dpg.child_window(width=430, height=330, border=False):
+                    with dpg.child_window(width=430, height=390, border=False):
                         self.sliders.build()
                         dpg.add_text("", tag="readout")
                     with dpg.group():
@@ -254,7 +260,9 @@ class App:
         if steps:
             self.hear_from_listener()
             scene, bubbles = self.coupling.update()
-            self.engine.send(scene=scene, bubbles=bubbles, gain=self.params["gain"])
+            p = self.params
+            self.engine.send(scene=scene, bubbles=bubbles, gain=p["gain"],
+                             tone=(round(p["bass"]), round(p["mid"]), round(p["treble"])))
             self.rocks.step(steps * dt, self.coupling.kind)
 
     def tallest_view(self):
