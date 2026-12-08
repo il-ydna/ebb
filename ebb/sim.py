@@ -31,8 +31,8 @@ K_TURB = 0.5
 C_AIR = 0.005
 THICKNESS = 0.3  # m, how far the slice extends toward the viewer
 
-# Erosion is a time-lapse: water passing at 1 m/s wears away one cell of rock in this
-# many seconds, and the rate goes as speed squared, like the drag on the rock's surface.
+# Erosion is a time-lapse: at a rate of 1, water passing at 1 m/s wears away one cell of
+# rock in this many seconds. Wear goes as speed squared, like the drag on the surface.
 ERODE_TIME = 3.0
 
 _started = False
@@ -96,6 +96,7 @@ class River:
         self.water_depth = 0.08  # m; the amount of water, as its depth if spread evenly
         self.time = 0.0
         self.eroding = False
+        self.erosion_rate = 1.0  # multiplies the wear; see ERODE_TIME
         self.rock_distance.fill(1.0)
         self.reset()
 
@@ -469,14 +470,14 @@ class River:
                 self.bin_sums[b, 2] += flux * dt * here.y
 
     @ti.kernel
-    def _erode(self, dt: float):
+    def _erode(self, dt: float, rate: float):
         for i, j in self.rock:
             if self.rock[i, j] == 1 and i > 0 and i < self.nx - 1 and j > 0 and j < self.nz - 1:
                 fastest = 0.0
                 for di, dj in ti.static(((-1, 0), (1, 0), (0, -1), (0, 1))):
                     if self.kind[i + di, j + dj] == FLUID:
                         fastest = max(fastest, self._centre_velocity(i + di, j + dj).norm())
-                self.wear[i, j] += dt * fastest * fastest / ERODE_TIME
+                self.wear[i, j] += dt * rate * fastest * fastest / ERODE_TIME
 
     def step(self, dt, flip=0.95, pressure_calls=4):
         width = self.inflow_speed * dt
@@ -489,7 +490,7 @@ class River:
         self._project()
         self._entrain(dt)
         if self.eroding:
-            self._erode(dt)
+            self._erode(dt, self.erosion_rate)
         self._to_particles(dt, flip, self.grade)
         self.time += dt
         self.bin_time += dt

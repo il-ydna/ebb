@@ -29,8 +29,11 @@ def _steps(value, step):
 class Coupling:
     def __init__(self, river, distance=1.5, height=1.0, eps=0.02):
         self.river = river
-        self.distance = distance  # listener's distance from the slice, m
-        self.height = height  # and height above the water
+        # The listener: along the stream from the middle of the slice, toward the
+        # viewer from the slice, and above the water. Metres.
+        self.along = 0.0
+        self.distance = distance
+        self.height = height
         self.eps = eps  # fractional radius excitation of a new bubble
         # Largest bubble radius on each route, m. Fine bubbles are ones the sim cannot
         # resolve (half a cell is the honest limit); pocket bubbles larger than a
@@ -77,7 +80,7 @@ class Coupling:
             )
             for b in range(river.bins)
         )
-        return Scene(listener=(0.0, 0.0, self.height), emitters=emitters)
+        return Scene(listener=(self.along, 0.0, self.height), emitters=emitters)
 
     def _pockets(self, kind):
         river = self.river

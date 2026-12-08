@@ -150,12 +150,32 @@ def test_water_wears_rock_away_fastest_where_it_runs_fastest(river):
     near = np.abs(pos[:, 0] - 1.0) < 0.1
     fastest = np.hypot(*vel[near].T).max()
     assert wear.max() <= 1.2 * fastest**2 / ERODE_TIME  # one second at the local speed
+    river.erosion_rate = 5.0  # the rate scales the wear
+    run(river, 1.0)
+    assert 2.5 < river.read_wear().sum() / wear.sum() < 10
+    river.erosion_rate = 1.0
     # Buried and dry cells are untouched; enough wear removes cells, then the rock.
     cells = mask.sum()
     rocks.wear(np.where(wear > 0, 1.0, 0.0))
     assert 0 < rocks.mask().sum() < cells
     rocks.wear(np.ones_like(wear))
     assert len(rocks.rocks) == 0 and river.rock.to_numpy().sum() == 0
+
+
+def test_the_listener_can_be_anywhere_along_the_stream(river):
+    set_up(river, grade=0.02, speed=0.5, depth=0.08, rocks=[])
+    coupling = Coupling(river)
+    coupling.along, coupling.height = -0.6, 0.25
+    run(river, 4 * DT)
+    scene, _ = coupling.update()
+    assert scene.listener == (-0.6, 0.0, 0.25)
+    synth = BubbleSynth(48000)
+    synth.set_scene(scene)
+    left_of_listener = synth.em[0]  # first stretch, at x = -0.94: r, sin, gain L, gain R, ...
+    right_of_listener = synth.em[-1]
+    assert left_of_listener[2] > left_of_listener[3]  # louder in the left ear
+    assert right_of_listener[3] > right_of_listener[2]
+    assert left_of_listener[0] < right_of_listener[0]  # and nearer
 
 
 def test_a_sealed_pocket_rings_once(river):

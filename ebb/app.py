@@ -27,10 +27,10 @@ SLIDERS = [
         ("speed", "inflow speed", 0.1, 2, False, "{:.2f} m/s"),
         ("depth", "water (as an even depth)", 2, 20, False, "{:.0f} cm"),
         ("brush", "rock brush size", 1, 8, False, "{:.1f} cm"),
-        ("fine_cap", "largest fine bubble", 1, 12, False, "{:.1f} mm"),
+        ("erosion", "erosion rate", 0.1, 20, True, "{:.2g}x"),
+        ("fine_cap", "largest fine bubble", 1, 40, True, "{:.1f} mm"),
         ("pocket_cap", "largest pocket bubble", 4, 30, False, "{:.0f} mm"),
-        ("distance", "listener distance", 0.3, 10, True, "{:.2g} m"),
-        ("height", "listener height", 0.1, 3, True, "{:.2g} m"),
+        ("distance", "listener distance toward you", 0.3, 10, True, "{:.2g} m"),
         ("gain", "playback gain", -20, 50, False, "{:+.0f} dB"),
     ]),
 ]
@@ -41,12 +41,12 @@ class App:
         # Slope in percent, depth and brush radius in centimetres, bubble caps in
         # millimetres, the rest SI.
         self.params = dict(
-            slope=2.0, speed=0.5, depth=8.0, brush=3.0, fine_cap=8.0, pocket_cap=15.0,
-            distance=1.5, height=1.0, gain=14.0,
+            slope=2.0, speed=0.5, depth=8.0, brush=3.0, erosion=1.0, fine_cap=8.0, pocket_cap=15.0,
+            distance=1.5, gain=14.0,
         )
         self.river = River(arch=arch)
         self.rocks = Rocks(self.river)
-        self.coupling = Coupling(self.river)
+        self.coupling = Coupling(self.river, height=0.3)
         self.apply_params()
         self.rocks.set_circles(DEFAULT_ROCKS)
         self.river.reset()
@@ -60,6 +60,7 @@ class App:
         self.picture = np.ones(first.shape[:2] + (4,), dtype=np.float32)
         self.picture[..., :3] = first
         self.grabbed = None  # (rock index, cells from its corner to the cursor) while dragging
+        self.moving_listener = False
         self.frame = 0
         self.was_down = False
         self.was_right = False
@@ -75,7 +76,7 @@ class App:
         self.river.inflow_speed = p["speed"]
         self.river.water_depth = p["depth"] / 100
         self.coupling.distance = p["distance"]
-        self.coupling.height = p["height"]
+        self.river.erosion_rate = p["erosion"]
         self.coupling.fine_cap = p["fine_cap"] / 1000
         self.coupling.pocket_cap = p["pocket_cap"] / 1000
 
@@ -92,12 +93,12 @@ class App:
                 dpg.add_button(label="Clear rocks", callback=lambda: self.rocks.clear())
                 dpg.add_checkbox(label="Erosion", callback=self.on_erosion)
                 dpg.add_text("drag to draw a rock, drag a rock to move it, double-click it to "
-                             "remove it.  + marks the listener",
+                             "remove it.  drag the + to move the listener",
                              color=(120, 120, 120))
             dpg.add_image("picture", width=VIEW_W, height=self.view_h, tag="river")
             dpg.add_spacer(height=6)
             with dpg.group(horizontal=True):
-                with dpg.child_window(width=430, height=370, border=False):
+                with dpg.child_window(width=430, height=395, border=False):
                     self.sliders.build()
                     dpg.add_text("", tag="readout")
                 with dpg.group():
@@ -131,7 +132,14 @@ class App:
         down = dpg.is_mouse_button_down(dpg.mvMouseButton_Left)
         right = dpg.is_mouse_button_down(dpg.mvMouseButton_Right)
         rocks = self.rocks
-        if at is not None:
+        if down and not self.was_down and at is not None:
+            lx, lz = self.listener()
+            self.moving_listener = abs(at[0] - lx) < 0.03 and abs(at[1] - lz) < 0.03
+        if self.moving_listener:
+            if down and at is not None:
+                self.place_listener(*at)
+            self.moving_listener = down
+        elif at is not None:
             cell = (int(at[0] / self.river.dx), int(at[1] / self.river.dx))
             under = rocks.rock_at(*at)
             remove = dpg.is_mouse_button_double_clicked(dpg.mvMouseButton_Left) or (
@@ -176,22 +184,29 @@ class App:
             scene, bubbles = self.coupling.update()
             self.engine.send(scene=scene, bubbles=bubbles, gain=self.params["gain"])
 
+    def water_level(self, x):
+        """Height the listener's height is measured from: the water, if it lay evenly."""
+        return self.river.bed_height(x) + self.river.water_depth
+
+    def listener(self):
+        """Where the listener is in the slice, metres from its bottom-left corner.
+        (Their distance toward you is out of the picture.)"""
+        x = self.river.length / 2 + self.coupling.along
+        return x, self.water_level(x) + self.coupling.height
+
+    def place_listener(self, x, z):
+        x = min(max(x, 0.0), self.river.length)
+        self.coupling.along = x - self.river.length / 2
+        self.coupling.height = max(z - self.water_level(x), 0.02)  # it stays above water
+
     def mark_listener(self):
-        """Draw a cross where the listener is: above the middle of the slice, at their
-        height over the water. (Their distance is toward you, out of the picture.) If
-        that is above the top of the view, the cross sits at the top under a ^."""
-        river = self.river
+        """Draw a cross at the listener."""
         rows, columns = self.picture.shape[:2]
-        scale = RENDER_SCALE / river.dx  # pixels per metre
-        middle = river.length / 2
-        z = river.bed_height(middle) + river.water_depth + self.params["height"]
-        col = int(middle * scale)
-        row = rows - 1 - int(z * scale)
+        scale = RENDER_SCALE / self.river.dx  # pixels per metre
+        x, z = self.listener()
+        col = min(max(int(x * scale), 4), columns - 5)
+        row = min(max(rows - 1 - int(z * scale), 4), rows - 5)
         colour = (1.0, 0.85, 0.3)
-        if row < 9:
-            row = 9
-            for k in range(3):  # the ^
-                self.picture[1 + k, [col - k, col + k], :3] = colour
         self.picture[row, col - 4 : col + 5, :3] = colour
         self.picture[row - 4 : row + 5, col, :3] = colour
 
@@ -225,7 +240,7 @@ def main():
     app = App(arch=args.arch)
     dpg.create_context()
     app.build()
-    dpg.create_viewport(title="ebb", width=VIEW_W + 30, height=app.view_h + 470)
+    dpg.create_viewport(title="ebb", width=VIEW_W + 30, height=app.view_h + 495)
     dpg.setup_dearpygui()
     dpg.show_viewport()
     dpg.set_primary_window("main", True)
