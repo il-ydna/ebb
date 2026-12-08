@@ -16,7 +16,6 @@ from .synth import Emitter, Scene
 
 POCKET_CORE = np.ones((2, 2), dtype=bool)  # thinner gaps are noise between particles
 QUIET_FRAMES = 20
-MAX_BUBBLE = 0.01  # m; anything larger is torn apart before it can ring as one bubble
 BUBBLE_RISE = 0.25  # m/s, terminal rise speed of millimetre-to-centimetre bubbles
 # A trapped tube of air breaks up into bubbles about nine tube-radii apart
 # (Rayleigh-Plateau), each roughly as wide as the tube.
@@ -33,6 +32,11 @@ class Coupling:
         self.distance = distance  # listener's distance from the slice, m
         self.height = height  # and height above the water
         self.eps = eps  # fractional radius excitation of a new bubble
+        # Largest bubble radius on each route, m. Fine bubbles are ones the sim cannot
+        # resolve (half a cell is the honest limit); pocket bubbles larger than a
+        # centimetre or two would in reality wobble apart before ringing as one.
+        self.fine_cap = 0.008
+        self.pocket_cap = 0.015
         self.rng = np.random.default_rng(11)
         self._age = np.zeros((river.nx, river.nz), dtype=int)  # frames each pocket cell has been sealed
         self._quiet = np.zeros((river.nx, river.nz), dtype=int)  # frames until a spot may ring again
@@ -65,7 +69,7 @@ class Coupling:
                 y=self.distance,
                 flux=float(air[b]),
                 dissipation=float(dissipation[b]) if air[b] > 0 else 1.0,
-                a_max=river.dx / 2,  # anything bigger is a pocket the sim resolves
+                a_max=self.fine_cap,
                 depth_min=1e-3,
                 depth_max=float(reach[b]),
                 rise=float(rise[b]) if air[b] > 0 else BUBBLE_RISE,
@@ -106,7 +110,7 @@ class Coupling:
         centres = np.array(ndimage.center_of_mass(enclosed, labels, new)) + 0.5  # cells
         x, radius, depth, delay = [], [], [], []
         for (ci, cj), cells in zip(centres, size[new]):
-            tube = min(np.sqrt(cells * river.dx**2 / np.pi), MAX_BUBBLE)
+            tube = min(np.sqrt(cells * river.dx**2 / np.pi), self.pocket_cap)
             n = max(1, round(THICKNESS / (BREAKUP_SPACING * tube)))
             wet = np.flatnonzero(kind[int(ci)] == FLUID)
             surface = (wet[-1] + 1) if len(wet) else cj

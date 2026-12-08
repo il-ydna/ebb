@@ -2,12 +2,13 @@ import time
 
 import numpy as np
 import pytest
-from scipy import signal
+from scipy import ndimage, signal
 
 from ebb.audio import Engine
 from ebb.coupling import Coupling
 from ebb.physics import minnaert_freq
-from ebb.sim import AIR, DEFAULT_ROCKS, FLUID, SOLID, River
+from ebb.rocks import DEFAULT_ROCKS, Rocks
+from ebb.sim import AIR, ERODE_TIME, FLUID, SOLID, River
 from ebb.synth import BubbleSynth, Emitter, Scene
 
 DT = 1 / 240
@@ -27,8 +28,11 @@ def set_up(river, grade, speed, depth, rocks):
     river.inflow_speed = speed
     river.water_depth = depth
     river.set_grade(grade)
-    river.set_rocks(rocks)
+    placed = Rocks(river)
+    placed.set_circles(rocks)
+    river.eroding = False
     river.reset()
+    return placed
 
 
 def surface_rows(river):
@@ -83,7 +87,7 @@ def test_changing_the_amount_of_water_takes_effect_through_the_inflow(river):
 
 
 def test_water_over_rocks_entrains_air_where_it_breaks(river):
-    set_up(river, grade=0.02, speed=0.5, depth=0.08, rocks=DEFAULT_ROCKS)
+    rocks = set_up(river, grade=0.02, speed=0.5, depth=0.08, rocks=DEFAULT_ROCKS)
     coupling = Coupling(river)
     run(river, 4.0)
     coupling.update()
@@ -95,19 +99,63 @@ def test_water_over_rocks_entrains_air_where_it_breaks(river):
     assert len(scene.emitters) == river.bins
     assert flux.sum() > 0
     assert (flux == 0).any()  # some stretches run smooth
-    # No water inside the rocks.
+    # No water inside the rocks, beyond the odd particle clipping a corner cell.
     pos, _ = river.particles()
-    for x, z, radius in river.rock_circles():
-        assert np.hypot(pos[:, 0] - x, pos[:, 1] - z).min() > radius * 0.98
+    cell = (pos / river.dx).astype(int)
+    depth = ndimage.distance_transform_edt(rocks.mask())[cell[:, 0], cell[:, 1]]
+    assert depth.max() <= 1
+    assert (depth > 0).mean() < 0.002
 
 
 def test_rocks_ride_on_the_bed_when_it_tilts(river):
-    set_up(river, grade=0.0, speed=0.5, depth=0.08, rocks=[(0.5, 0.01, 0.05)])
-    flat = river.rock_circles()[0]
+    rocks = set_up(river, grade=0.0, speed=0.5, depth=0.08, rocks=[(0.5, 0.01, 0.05)])
+    flat = np.argwhere(rocks.mask())[:, 1].mean()
     river.set_grade(0.05)
-    tilted = river.rock_circles()[0]
-    assert np.isclose(tilted[1] - flat[1], 0.05 * (river.length - 0.5))
-    assert river.open.to_numpy()[round(0.5 / river.dx), round(tilted[1] / river.dx)] == 0
+    rocks.update()
+    tilted = np.argwhere(rocks.mask())[:, 1].mean()
+    assert abs((tilted - flat) * river.dx - 0.05 * (river.length - 0.5)) < river.dx
+    assert (river.open.to_numpy()[rocks.mask()] == 0).all()
+
+
+def test_a_scribbled_outline_becomes_a_solid_rock_you_can_move_and_remove(river):
+    rocks = set_up(river, grade=0.0, speed=0.5, depth=0.08, rocks=[])
+    for angle in np.linspace(0, 2 * np.pi, 40):  # draw a ring
+        rocks.paint(1.0 + 0.08 * np.cos(angle), 0.25 + 0.08 * np.sin(angle), 0.01)
+    assert rocks.painting and not rocks.mask()[160, 40]  # hollow while drawing
+    rocks.finish_stroke()
+    assert len(rocks.rocks) == 1 and rocks.mask()[160, 40]  # filled in
+    assert rocks.rock_at(1.0, 0.25) == 0 and rocks.rock_at(0.3, 0.25) is None
+    cells = rocks.mask().sum()
+
+    column, row = rocks.corner(0)
+    rocks.move(0, column + 30, row - 5)
+    assert rocks.mask().sum() == cells
+    assert rocks.rock_at(1.0 + 30 * river.dx, 0.25 - 5 * river.dx) == 0
+    assert (river.rock.to_numpy() == rocks.mask()).all()
+
+    rocks.remove(0)
+    assert not rocks.mask().any() and river.rock.to_numpy().sum() == 0
+
+
+def test_water_wears_rock_away_fastest_where_it_runs_fastest(river):
+    rocks = set_up(river, grade=0.03, speed=0.6, depth=0.08, rocks=[(1.0, 0.0, 0.05)])
+    run(river, 2.0)
+    river.eroding = True
+    river.read_wear()
+    run(river, 1.0)
+    wear = river.read_wear()
+    mask = rocks.mask()
+    assert wear[~mask].sum() == 0 and wear[mask].max() > 0
+    pos, vel = river.particles()
+    near = np.abs(pos[:, 0] - 1.0) < 0.1
+    fastest = np.hypot(*vel[near].T).max()
+    assert wear.max() <= 1.2 * fastest**2 / ERODE_TIME  # one second at the local speed
+    # Buried and dry cells are untouched; enough wear removes cells, then the rock.
+    cells = mask.sum()
+    rocks.wear(np.where(wear > 0, 1.0, 0.0))
+    assert 0 < rocks.mask().sum() < cells
+    rocks.wear(np.ones_like(wear))
+    assert len(rocks.rocks) == 0 and river.rock.to_numpy().sum() == 0
 
 
 def test_a_sealed_pocket_rings_once(river):
@@ -122,7 +170,7 @@ def test_a_sealed_pocket_rings_once(river):
     assert bubbles is not None and coupling.pockets == 1
     assert np.allclose(bubbles["x"], 102 * river.dx - river.length / 2, atol=river.dx)
     assert np.allclose(bubbles["depth"], 18 * river.dx, atol=river.dx)
-    assert (bubbles["radius"] <= 0.011).all()
+    assert (bubbles["radius"] <= 1.1 * coupling.pocket_cap).all()
     for _ in range(5):
         assert coupling._pockets(kind) is None  # still there: stays quiet
 

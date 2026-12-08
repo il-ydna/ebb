@@ -10,13 +10,13 @@ import os
 
 import numpy as np
 import taichi as ti
+from scipy import ndimage
 
 AIR, FLUID, SOLID = 0, 1, 2
 G = 9.81
 RHO = 998.0
 SIGMA = 0.0728
 PPC = 4  # particles per cell at rest
-MAX_ROCKS = 16
 SWEEPS = 8  # pressure sweeps per kernel call
 SOR = 1.7
 BED_FRICTION = 0.04  # quadratic drag coefficient of a gravel bed (Manning n ~ 0.04)
@@ -31,8 +31,9 @@ K_TURB = 0.5
 C_AIR = 0.005
 THICKNESS = 0.3  # m, how far the slice extends toward the viewer
 
-# x, height of the centre above the bed, radius; metres
-DEFAULT_ROCKS = [(0.45, -0.01, 0.06), (1.15, 0.0, 0.05), (1.6, -0.01, 0.04)]
+# Erosion is a time-lapse: water passing at 1 m/s wears away one cell of rock in this
+# many seconds, and the rate goes as speed squared, like the drag on the rock's surface.
+ERODE_TIME = 3.0
 
 _started = False
 
@@ -79,8 +80,9 @@ class River:
         self.density = ti.field(float, (nx, nz))  # particles per cell, smoothed
         self.p = ti.field(float, (nx, nz))  # pressure * dt / (rho dx), m/s
         self.air = ti.field(float, (nx, nz))  # entrained air this step, m^3/s
-        self.rocks = ti.Vector.field(3, float, MAX_ROCKS)  # x, z, radius
-        self.rock_count = ti.field(int, ())
+        self.rock = ti.field(int, (nx, nz))  # 1 where there is rock
+        self.rock_distance = ti.field(float, (nx, nz))  # m to the rock surface, negative inside
+        self.wear = ti.field(float, (nx, nz))  # cells' worth of rock worn off since last read
         # Per stretch of stream, summed over the steps since the last read. Columns:
         # air (m^3), then dissipation (W/kg) and vertical water speed (m/s), both
         # weighted by air. One field, so reading it back is one trip to the GPU.
@@ -93,7 +95,8 @@ class River:
         self.inflow_speed = 0.5  # m/s
         self.water_depth = 0.08  # m; the amount of water, as its depth if spread evenly
         self.time = 0.0
-        self.rock_list = []  # (x, height above bed, radius)
+        self.eroding = False
+        self.rock_distance.fill(1.0)
         self.reset()
 
     # ---- setup ----
@@ -129,7 +132,7 @@ class River:
         self.time = 0.0
         self.bin_time = 0.0
         self.inlet_height[None] = rows * dx
-        self._place_rocks()
+        self._build_solids(self.grade)
         self._clear_bins()
 
     def _rows(self):
@@ -139,35 +142,48 @@ class River:
         """How many particles the channel should hold."""
         return min(self.nx * self._rows() * PPC, self.capacity)
 
-    def set_rocks(self, rocks):
-        """rocks: list of (x, height of centre above the bed, radius), in metres."""
-        self.rock_list = [tuple(float(v) for v in r) for r in rocks[:MAX_ROCKS]]
-        self._place_rocks()
+    def set_rocks(self, mask):
+        """mask: (nx, nz) boolean array, True where there is rock."""
+        mask = np.asarray(mask, dtype=bool)
+        if mask.any():
+            outside = ndimage.distance_transform_edt(~mask)
+            inside = ndimage.distance_transform_edt(mask)
+            distance = np.where(mask, 0.5 - inside, outside - 0.5) * self.dx
+        else:
+            distance = np.ones(mask.shape)
+        self.rock.from_numpy(mask.astype(np.int32))
+        self.rock_distance.from_numpy(np.minimum(distance, 4 * self.dx).astype(np.float32))
+        self._build_solids(self.grade)
 
     def set_grade(self, grade):
-        """Tilt the bed. Rocks keep their height above it."""
+        """Tilt the bed."""
         self.grade = grade
-        self._place_rocks()
+        self._build_solids(grade)
 
-    def rock_circles(self):
-        """Rocks as (x, z, radius) in the slice's own coordinates."""
-        return [(x, self.bed_height(x) + lift, r) for x, lift, r in self.rock_list]
-
-    def _place_rocks(self):
-        for k, rock in enumerate(self.rock_circles()):
-            self.rocks[k] = rock
-        self.rock_count[None] = len(self.rock_list)
-        self._build_solids(self.grade)
+    @ti.func
+    def _to_rock(self, pos):
+        """Distance from a point to the nearest rock surface (negative inside) and the
+        direction away from it, as (distance, x, z)."""
+        g = pos / self.dx - 0.5
+        i = ti.math.clamp(int(ti.floor(g.x)), 0, self.nx - 2)
+        j = ti.math.clamp(int(ti.floor(g.y)), 0, self.nz - 2)
+        tx = ti.math.clamp(g.x - i, 0.0, 1.0)
+        tz = ti.math.clamp(g.y - j, 0.0, 1.0)
+        a, b = self.rock_distance[i, j], self.rock_distance[i + 1, j]
+        c, d = self.rock_distance[i, j + 1], self.rock_distance[i + 1, j + 1]
+        distance = (a * (1 - tx) + b * tx) * (1 - tz) + (c * (1 - tx) + d * tx) * tz
+        away = ti.Vector([(b - a) * (1 - tz) + (d - c) * tz, (c - a) * (1 - tx) + (d - b) * tx])
+        length = away.norm()
+        away = away / length if length > 1e-9 else ti.Vector([0.0, 1.0])
+        return ti.Vector([distance, away.x, away.y])
 
     @ti.kernel
     def _build_solids(self, grade: float):
         for i, j in self.open:
             centre = ti.Vector([i + 0.5, j + 0.5]) * self.dx
-            solid = centre.y < self._bed(centre.x, grade) or j >= self.nz - 1
-            for k in range(self.rock_count[None]):
-                rock = self.rocks[k]
-                if (centre - ti.Vector([rock.x, rock.y])).norm() < rock.z:
-                    solid = True
+            solid = (
+                centre.y < self._bed(centre.x, grade) or j >= self.nz - 1 or self.rock[i, j] == 1
+            )
             self.open[i, j] = 0 if solid else 1
 
     @ti.kernel
@@ -375,14 +391,11 @@ class River:
             if pos.x < 0:
                 pos.x = 0.0
                 v.x = max(v.x, 0.0)
-            for k in range(self.rock_count[None]):
-                rock = self.rocks[k]
-                away = pos - ti.Vector([rock.x, rock.y])
-                dist = away.norm()
-                if dist < rock.z + radius:
-                    normal = away / dist if dist > 1e-6 else ti.Vector([0.0, 1.0])
-                    pos += normal * (rock.z + radius - dist)
-                    v -= normal * min(v.dot(normal), 0.0)
+            near = self._to_rock(pos)
+            if near.x < radius:
+                normal = ti.Vector([near.y, near.z])
+                pos += normal * (radius - near.x)
+                v -= normal * min(v.dot(normal), 0.0)
             floor = self._bed(pos.x, grade) + radius
             if pos.y < floor:
                 pos.y = floor
@@ -455,6 +468,16 @@ class River:
                 self.bin_sums[b, 1] += flux * dt * energy**1.5 / dx
                 self.bin_sums[b, 2] += flux * dt * here.y
 
+    @ti.kernel
+    def _erode(self, dt: float):
+        for i, j in self.rock:
+            if self.rock[i, j] == 1 and i > 0 and i < self.nx - 1 and j > 0 and j < self.nz - 1:
+                fastest = 0.0
+                for di, dj in ti.static(((-1, 0), (1, 0), (0, -1), (0, 1))):
+                    if self.kind[i + di, j + dj] == FLUID:
+                        fastest = max(fastest, self._centre_velocity(i + di, j + dj).norm())
+                self.wear[i, j] += dt * fastest * fastest / ERODE_TIME
+
     def step(self, dt, flip=0.95, pressure_calls=4):
         width = self.inflow_speed * dt
         if width > 0:
@@ -465,6 +488,8 @@ class River:
             self._pressure()
         self._project()
         self._entrain(dt)
+        if self.eroding:
+            self._erode(dt)
         self._to_particles(dt, flip, self.grade)
         self.time += dt
         self.bin_time += dt
@@ -483,6 +508,12 @@ class River:
         self._clear_bins()
         self.bin_time = 0.0
         return air / elapsed, dissipation / weight, sink / weight
+
+    def read_wear(self):
+        """Rock worn off each cell since the last call, in cells' worth, as (nx, nz)."""
+        wear = self.wear.to_numpy()
+        self.wear.fill(0)
+        return wear
 
     def cells(self):
         """Cell kinds as an (nx, nz) array of AIR / FLUID / SOLID."""
@@ -522,10 +553,8 @@ class River:
                 water = water * (1 - foam) + ti.Vector([1.0, 1.0, 1.0]) * foam
                 cover = ti.math.clamp(total.x / (0.5 * PPC), 0.0, 1.0)
                 colour = sky * (1 - cover) + water * cover
-            for k in range(self.rock_count[None]):
-                rock = self.rocks[k]
-                if (at - ti.Vector([rock.x, rock.y])).norm() < rock.z:
-                    colour = ti.Vector([0.30, 0.29, 0.27])
+            if self._to_rock(at).x < 0:
+                colour = ti.Vector([0.30, 0.29, 0.27])
             if at.y < self._bed(at.x, grade):
                 colour = ti.Vector([0.16, 0.15, 0.14])
             self.image[x, y] = colour

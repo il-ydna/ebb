@@ -4,7 +4,6 @@
 """
 
 import argparse
-import math
 import time
 
 import dearpygui.dearpygui as dpg
@@ -13,19 +12,23 @@ import numpy as np
 from .audio import Engine
 from .coupling import Coupling
 from .physics import P_REF
-from .sim import DEFAULT_ROCKS, MAX_ROCKS, RENDER_SCALE, River
+from .rocks import DEFAULT_ROCKS, Rocks
+from .sim import RENDER_SCALE, River
 from .ui import Sliders, Spectrogram
 
 VIEW_W = 1120  # pixels the slice is drawn across
 STEP = 1 / 240  # s of water per sim step
 MAX_STEPS = 8  # per frame; beyond this the water runs slower than real time
+ERODE_EVERY = 12  # frames between taking worn-off rock away
 
 SLIDERS = [
     ("", [
         ("slope", "bed slope", 0, 10, False, "{:.1f} %"),
         ("speed", "inflow speed", 0.1, 2, False, "{:.2f} m/s"),
         ("depth", "water (as an even depth)", 2, 20, False, "{:.0f} cm"),
-        ("rock", "new rock radius", 2, 12, False, "{:.0f} cm"),
+        ("brush", "rock brush size", 1, 8, False, "{:.1f} cm"),
+        ("fine_cap", "largest fine bubble", 1, 12, False, "{:.1f} mm"),
+        ("pocket_cap", "largest pocket bubble", 4, 30, False, "{:.0f} mm"),
         ("distance", "listener distance", 0.3, 10, True, "{:.2g} m"),
         ("height", "listener height", 0.1, 3, True, "{:.2g} m"),
         ("gain", "playback gain", -20, 50, False, "{:+.0f} dB"),
@@ -35,14 +38,17 @@ SLIDERS = [
 
 class App:
     def __init__(self, arch=None):
-        # Slope in percent, depth and rock radius in centimetres, the rest SI.
+        # Slope in percent, depth and brush radius in centimetres, bubble caps in
+        # millimetres, the rest SI.
         self.params = dict(
-            slope=2.0, speed=0.5, depth=8.0, rock=5.0, distance=1.5, height=1.0, gain=14.0
+            slope=2.0, speed=0.5, depth=8.0, brush=3.0, fine_cap=8.0, pocket_cap=15.0,
+            distance=1.5, height=1.0, gain=14.0,
         )
         self.river = River(arch=arch)
+        self.rocks = Rocks(self.river)
         self.coupling = Coupling(self.river)
         self.apply_params()
-        self.river.set_rocks(DEFAULT_ROCKS)
+        self.rocks.set_circles(DEFAULT_ROCKS)
         self.river.reset()
 
         self.engine = Engine()
@@ -53,7 +59,8 @@ class App:
         first = self.river.draw()
         self.picture = np.ones(first.shape[:2] + (4,), dtype=np.float32)
         self.picture[..., :3] = first
-        self.grabbed = None  # index of the rock being dragged
+        self.grabbed = None  # (rock index, cells from its corner to the cursor) while dragging
+        self.frame = 0
         self.was_down = False
         self.was_right = False
         self.last = time.perf_counter()
@@ -64,10 +71,13 @@ class App:
         p = self.params
         if p["slope"] / 100 != self.river.grade:
             self.river.set_grade(p["slope"] / 100)
+            self.rocks.update()  # they ride on the bed
         self.river.inflow_speed = p["speed"]
         self.river.water_depth = p["depth"] / 100
         self.coupling.distance = p["distance"]
         self.coupling.height = p["height"]
+        self.coupling.fine_cap = p["fine_cap"] / 1000
+        self.coupling.pocket_cap = p["pocket_cap"] / 1000
 
     # ---- window ----
 
@@ -79,19 +89,24 @@ class App:
         with dpg.window(tag="main"):
             with dpg.group(horizontal=True):
                 dpg.add_button(label="Reset water", callback=lambda: self.river.reset())
-                dpg.add_button(label="Clear rocks", callback=lambda: self.river.set_rocks([]))
-                dpg.add_text("click to add a rock, drag to move it, right-click to remove it.  "
-                             "+ marks the listener",
+                dpg.add_button(label="Clear rocks", callback=lambda: self.rocks.clear())
+                dpg.add_checkbox(label="Erosion", callback=self.on_erosion)
+                dpg.add_text("drag to draw a rock, drag a rock to move it, double-click it to "
+                             "remove it.  + marks the listener",
                              color=(120, 120, 120))
             dpg.add_image("picture", width=VIEW_W, height=self.view_h, tag="river")
             dpg.add_spacer(height=6)
             with dpg.group(horizontal=True):
-                with dpg.child_window(width=430, height=340, border=False):
+                with dpg.child_window(width=430, height=370, border=False):
                     self.sliders.build()
                     dpg.add_text("", tag="readout")
                 with dpg.group():
                     self.spectrogram.place()
         self.sliders.show(self.params)
+
+    def on_erosion(self, _sender, on):
+        self.river.read_wear()  # start from a clean slate
+        self.river.eroding = bool(on)
 
     def on_slider(self, key, value):
         self.params = {**self.params, key: value}
@@ -111,41 +126,32 @@ class App:
             (1 - (my - y0) / self.view_h) * self.river.height,
         )
 
-    def rock_at(self, x, z):
-        for k, (rx, rz, radius) in enumerate(self.river.rock_circles()):
-            if math.hypot(x - rx, z - rz) < radius:
-                return k
-        return None
-
     def handle_mouse(self):
         at = self.pointer()
-        if at is not None:  # rocks are stored by their height above the bed
-            at = (at[0], at[1] - self.river.bed_height(at[0]))
         down = dpg.is_mouse_button_down(dpg.mvMouseButton_Left)
         right = dpg.is_mouse_button_down(dpg.mvMouseButton_Right)
-        rocks = list(self.river.rock_list)
-        changed = False
+        rocks = self.rocks
+        if at is not None:
+            cell = (int(at[0] / self.river.dx), int(at[1] / self.river.dx))
+            under = rocks.rock_at(*at)
+            remove = dpg.is_mouse_button_double_clicked(dpg.mvMouseButton_Left) or (
+                right and not self.was_right
+            )
+            if remove and under is not None and not rocks.painting:
+                rocks.remove(under)
+                self.grabbed = None
+            elif down and not self.was_down and under is not None:
+                column, row = rocks.corner(under)
+                self.grabbed = (under, cell[0] - column, cell[1] - row)
+            elif down and self.grabbed is not None:
+                k, di, dj = self.grabbed
+                rocks.move(k, cell[0] - di, cell[1] - dj)
+            elif down and (rocks.painting or not self.was_down):
+                rocks.paint(at[0], at[1], self.params["brush"] / 100)
         if not down:
             self.grabbed = None
-        elif at is not None:
-            if not self.was_down:
-                self.grabbed = self.rock_at(at[0], at[1] + self.river.bed_height(at[0]))
-                if self.grabbed is None and len(rocks) < MAX_ROCKS:
-                    rocks.append((at[0], at[1], self.params["rock"] / 100))
-                    self.grabbed = len(rocks) - 1
-                    changed = True
-            if self.grabbed is not None and rocks[self.grabbed][:2] != at:
-                rocks[self.grabbed] = (at[0], at[1], rocks[self.grabbed][2])
-                changed = True
-        if right and not self.was_right and at is not None:
-            k = self.rock_at(at[0], at[1] + self.river.bed_height(at[0]))
-            if k is not None:
-                del rocks[k]
-                self.grabbed = None
-                changed = True
+            rocks.finish_stroke()
         self.was_down, self.was_right = down, right
-        if changed:
-            self.river.set_rocks(rocks)
 
     # ---- each frame ----
 
@@ -163,6 +169,9 @@ class App:
             self.owed = 0.0
         if elapsed > 0:
             self.pace += (steps * STEP / elapsed - self.pace) * 0.05
+        self.frame += 1
+        if self.river.eroding and self.frame % ERODE_EVERY == 0:
+            self.rocks.erode()
         if steps:
             scene, bubbles = self.coupling.update()
             self.engine.send(scene=scene, bubbles=bubbles, gain=self.params["gain"])
@@ -216,7 +225,7 @@ def main():
     app = App(arch=args.arch)
     dpg.create_context()
     app.build()
-    dpg.create_viewport(title="ebb", width=VIEW_W + 30, height=app.view_h + 440)
+    dpg.create_viewport(title="ebb", width=VIEW_W + 30, height=app.view_h + 470)
     dpg.setup_dearpygui()
     dpg.show_viewport()
     dpg.set_primary_window("main", True)

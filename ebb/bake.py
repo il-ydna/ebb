@@ -15,7 +15,8 @@ from scipy.io import wavfile
 
 from .coupling import Coupling
 from .physics import P_REF
-from .sim import DEFAULT_ROCKS, River
+from .rocks import DEFAULT_ROCKS, Rocks
+from .sim import River
 from .synth import BubbleSynth
 
 FS = 48000
@@ -29,7 +30,7 @@ def bake(seconds, slope=0.02, depth=0.08, speed=0.5, rocks=DEFAULT_ROCKS, settle
     river.water_depth = depth
     river.inflow_speed = speed
     river.set_grade(slope)
-    river.set_rocks(rocks)
+    Rocks(river).set_circles(rocks)
     river.reset()
     coupling = Coupling(river)
     synth = BubbleSynth(FS)

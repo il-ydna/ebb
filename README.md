@@ -15,7 +15,7 @@ listener above the water.
 python3 -m venv .venv
 .venv/bin/pip install -e '.[dev]'
 
-.venv/bin/python -m ebb                 # the river: click to add rocks, drag to move them
+.venv/bin/python -m ebb                 # the river: draw rocks, drag them, let them erode
 .venv/bin/python -m ebb.lab             # the synth alone, driven by sliders
 .venv/bin/python -m ebb.bake            # run the river offline to out/river.wav + .png
 .venv/bin/python -m ebb.render --plot   # render the synth lab's presets to out/
@@ -27,6 +27,7 @@ The water runs on the GPU by default (`--arch cpu` or `EBB_ARCH=cpu` to change t
 ## Layout
 
 - `ebb/sim.py`: `River`, a 2D incompressible fluid (particles on a grid) in real units.
+- `ebb/rocks.py`: the rocks, as free-form shapes that can be painted, moved and worn away.
 - `ebb/coupling.py`: turns the river's state into air-entraining `Emitter`s and
   individual bubbles for the synth.
 - `ebb/physics.py`: bubble acoustics (pitch, damping, size distribution, path to the air).
