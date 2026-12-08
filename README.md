@@ -1,13 +1,14 @@
 # ebb
 
-A toy river you can listen to: a side-on slice of stream that you put rocks in, with a
-sound engine that works out what it would sound like.
+wondered how a brook babbles, so I made this. 
 
-Water is nearly silent; what you hear is air. Every bubble trapped under the surface
-rings for a few milliseconds at a pitch set by its size (the Minnaert resonance, about
-3.26 m/s divided by its radius). The fluid sim finds where the surface breaks and how
-much air goes under; the synth adds up the rings of those bubbles, in pascals at a
-listener above the water.
+water doesn't make sound, the air bubbles resonate as their shapes wobble their way into spheres
+
+so the project has two parts, a fluid sim to make the bubbles and a synth to convert said bubbles into sound.
+
+paint rocks into your river to personalize its soundscape, then let the relentless stream erode your song until it all washes away,
+
+then add some more rocks and do it all over again!
 
 ## Install and run
 
