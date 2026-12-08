@@ -60,8 +60,20 @@ If the GPU gives trouble, `--arch vulkan` or `--arch cuda` picks one by name, an
 `--arch cpu` runs the water on the processor instead, slowly. `--mute` runs without a
 sound device.
 
-To update, run the `pip install` line again with `--upgrade --force-reinstall --no-deps`
-added.
+### Update
+
+Run the install again with flags that make pip replace the copy it has. On macOS and
+Linux:
+
+```sh
+~/ebb-env/bin/pip install --force-reinstall --no-deps --no-cache-dir https://github.com/il-ydna/ebb/archive/refs/heads/main.zip
+```
+
+On Windows:
+
+```powershell
+py -m pip install --force-reinstall --no-deps --no-cache-dir https://github.com/il-ydna/ebb/archive/refs/heads/main.zip
+```
 
 ## Work on it
 
