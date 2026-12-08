@@ -9,11 +9,35 @@ rings for a few milliseconds at a pitch set by its size (the Minnaert resonance,
 much air goes under; the synth adds up the rings of those bubbles, in pascals at a
 listener above the water.
 
-## Run
+## Install and run
+
+You need Python 3.10 to 3.13 and a GPU with current drivers (the water runs on CUDA,
+Vulkan or Metal, whichever is there). Nothing else: no compiler, no CUDA toolkit.
 
 ```sh
+pip install https://github.com/il-ydna/ebb/archive/refs/heads/main.zip
+ebb
+```
+
+On Windows 11, from a fresh machine, in PowerShell:
+
+```powershell
+winget install Python.Python.3.12
+# open a new PowerShell window so that python is found, then:
+py -m pip install https://github.com/il-ydna/ebb/archive/refs/heads/main.zip
+py -m ebb
+```
+
+The first start takes a little longer while the water's code is compiled for your GPU.
+`ebb --arch cpu` runs the water on the processor instead, slowly. To update, run the
+`pip install` line again with `--upgrade --force-reinstall --no-deps`.
+
+## Work on it
+
+```sh
+git clone https://github.com/il-ydna/ebb && cd ebb
 python3 -m venv .venv
-.venv/bin/pip install -e '.[dev]'
+.venv/bin/pip install -e '.[dev]'       # on Windows: .venv\Scripts\pip
 
 .venv/bin/python -m ebb                 # the river: draw rocks, drag them, let them erode
 .venv/bin/python -m ebb.lab             # the synth alone, driven by sliders
@@ -25,8 +49,6 @@ python3 -m venv .venv
 In the river window: drag to draw a rock, drag a rock to move it, double-click it to
 remove it. Drag the + to move the listener, the two marks on the left edge to set where
 the water comes in, and the line under the picture to make the slice taller.
-
-The water runs on the GPU by default (`--arch cpu` or `EBB_ARCH=cpu` to change that).
 
 ## Layout
 

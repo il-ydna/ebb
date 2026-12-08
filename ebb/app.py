@@ -372,14 +372,16 @@ def hush_glfw():
 
 def main():
     parser = argparse.ArgumentParser(description="ebb: a slice of stream you can listen to")
-    parser.add_argument("--arch", choices=["gpu", "cpu"], help="where the water is computed")
+    parser.add_argument("--arch", choices=["gpu", "cpu", "cuda", "vulkan", "metal"],
+                        help="where the water is computed (default: gpu, whichever kind is there)")
     parser.add_argument("--mute", action="store_true", help="run without an audio device")
     parser.add_argument("--frames", type=int, help="exit after this many frames")
     args = parser.parse_args()
 
     app = App(arch=args.arch)
     app.engine.start(mute=args.mute)  # before the hush, so its process keeps the real stderr
-    hush_glfw()
+    if sys.platform == "darwin":
+        hush_glfw()
     try:
         dpg.create_context()
         # Sliders and buttons act here, between frames. Left to itself the window runs
