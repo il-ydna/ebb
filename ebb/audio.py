@@ -54,10 +54,16 @@ def _serve(inbox, outbox, stop, mute):
         except queue.Full:
             pass  # nobody is watching; the sound matters more than the meters
 
+    # Stop when told to, or when the window's process has gone without saying so.
+    parent = mp.parent_process()
+
+    def running():
+        return not stop.is_set() and (parent is None or parent.is_alive())
+
     if mute:
         scratch = np.zeros((BLOCK, 2), dtype=np.float32)
         due = time.perf_counter()
-        while not stop.is_set():
+        while running():
             block(scratch, BLOCK)
             due += BLOCK / FS
             time.sleep(max(0.0, due - time.perf_counter()))
@@ -66,7 +72,10 @@ def _serve(inbox, outbox, stop, mute):
 
         with sd.OutputStream(samplerate=FS, channels=2, blocksize=BLOCK, dtype="float32",
                              latency="high", callback=block):
-            stop.wait()
+            while running():
+                stop.wait(0.5)
+    # Leave at once, even with meter readings still queued for a window that has gone.
+    outbox.cancel_join_thread()
 
 
 class Engine:

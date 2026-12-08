@@ -4,6 +4,10 @@
 """
 
 import argparse
+import atexit
+import os
+import sys
+import threading
 import time
 
 import dearpygui.dearpygui as dpg
@@ -17,37 +21,37 @@ from .sim import RENDER_SCALE, River
 from .ui import Sliders, Spectrogram
 
 VIEW_W = 1120  # pixels the slice is drawn across
-STEP = 1 / 240  # s of water per sim step
-MAX_STEPS = 8  # per frame; beyond this the water runs slower than real time
+STEP = 1 / 240  # s of water per sim step, when frames keep up
+MAX_STEPS = 5  # per frame
+MAX_STEP = 1 / 140  # s; the longest step the water stays well-behaved with
 ERODE_EVERY = 12  # frames between taking worn-off rock away
 LISTENER_DISTANCE = 0.3  # m from the slice toward the viewer, which the picture cannot show
+GRAB = 0.03  # m; how near the cursor must be to pick up the listener or an inflow mark
+VIEW_HEIGHTS = (0.4, 0.75)  # m; how short and how tall the slice can be dragged
+PANEL_H = 495  # pixels of window below and around the slice
+DIVIDER_H = 11  # pixels; the strip under the slice that resizes it
+DIVIDER_COLOURS = ((90, 90, 90), (200, 200, 200))  # at rest, and under the cursor
 
 SLIDERS = [
     ("", [
-        ("slope", "bed slope", 0, 10, False, "{:.1f} %"),
+        ("slope", "bed slope", 0, 15, False, "{:.1f} %"),
         ("speed", "inflow speed", 0.1, 2, False, "{:.2f} m/s"),
-        ("depth", "water (as an even depth)", 2, 20, False, "{:.0f} cm"),
         ("brush", "rock brush size", 1, 8, False, "{:.1f} cm"),
         ("erosion", "erosion rate", 0.1, 20, True, "{:.2g}x"),
-        ("fine_cap", "largest fine bubble", 1, 40, True, "{:.1f} mm"),
-        ("pocket_cap", "largest pocket bubble", 4, 30, False, "{:.0f} mm"),
-        ("gain", "playback gain", -40, 30, False, "{:+.0f} dB"),
+        ("gain", "volume", -40, 30, False, "{:+.0f} dB"),
     ]),
 ]
 
 
 class App:
     def __init__(self, arch=None):
-        # Slope in percent, depth and brush radius in centimetres, bubble caps in
-        # millimetres, the rest SI.
-        self.params = dict(
-            slope=2.0, speed=0.5, depth=8.0, brush=3.0, erosion=1.0, fine_cap=8.0, pocket_cap=15.0,
-            gain=-2.0,
-        )
-        self.river = River(arch=arch)
+        # Slope in percent, brush radius in centimetres, the rest SI.
+        self.params = dict(slope=2.0, speed=0.5, brush=3.0, erosion=1.0, gain=-2.0)
+        self.river = River(arch=arch, max_height=VIEW_HEIGHTS[1])
         self.rocks = Rocks(self.river)
         # The listener stands at the near edge of the slice; drag the + to move them.
         self.coupling = Coupling(self.river, distance=LISTENER_DISTANCE, height=0.3)
+        self.listener_at = (self.river.length / 2, 0.4)  # in the slice, m from its bottom-left
         self.apply_params()
         self.rocks.set_circles(DEFAULT_ROCKS)
         self.river.reset()
@@ -56,12 +60,16 @@ class App:
         self.spectrogram = Spectrogram(self.engine)
         self.sliders = Sliders(SLIDERS, self.on_slider)
 
-        self.view_h = round(VIEW_W * self.river.nz / self.river.nx)
-        first = self.river.draw()
-        self.picture = np.ones(first.shape[:2] + (4,), dtype=np.float32)
-        self.picture[..., :3] = first
-        self.grabbed = None  # (rock index, cells from its corner to the cursor) while dragging
+        # The texture is as tall as the slice can get; the slice fills its top rows.
+        self.view_h = round(VIEW_W * self.river.view_nz / self.river.nx)
+        tallest = self.river.max_view_nz * RENDER_SCALE
+        self.picture = np.ones((tallest, self.river.nx * RENDER_SCALE, 4), dtype=np.float32)
+        self.shown = self.river.view_nz * RENDER_SCALE  # rows of the texture in use
+        self.resizing = False
+        self.divider_lit = False
+        self.grabbed = None  # (rock, metres from its centre to the cursor) while dragging
         self.moving_listener = False
+        self.moving_inflow = None  # 0 for the pipe's bottom mark, 1 for its top, while dragging
         self.frame = 0
         self.was_down = False
         self.was_right = False
@@ -72,13 +80,11 @@ class App:
     def apply_params(self):
         p = self.params
         if p["slope"] / 100 != self.river.grade:
+            old = self.river.grade
             self.river.set_grade(p["slope"] / 100)
-            self.rocks.update()  # they ride on the bed
+            self.rocks.retilt(old)  # they ride on the bed
         self.river.inflow_speed = p["speed"]
-        self.river.water_depth = p["depth"] / 100
         self.river.erosion_rate = p["erosion"]
-        self.coupling.fine_cap = p["fine_cap"] / 1000
-        self.coupling.pocket_cap = p["pocket_cap"] / 1000
 
     # ---- window ----
 
@@ -92,13 +98,26 @@ class App:
                 dpg.add_button(label="Reset water", callback=lambda: self.river.reset())
                 dpg.add_button(label="Clear rocks", callback=lambda: self.rocks.clear())
                 dpg.add_checkbox(label="Erosion", callback=self.on_erosion)
-                dpg.add_text("drag to draw a rock, drag a rock to move it, double-click it to "
-                             "remove it.  drag the + to move the listener",
-                             color=(120, 120, 120))
-            dpg.add_image("picture", width=VIEW_W, height=self.view_h, tag="river")
-            dpg.add_spacer(height=6)
+                dpg.add_checkbox(label="Rock physics",
+                                 callback=lambda _s, on: self.rocks.set_physics(on))
+            for hint in (
+                "rocks: drag to draw one, drag one to move it, double-click one to remove it",
+                "inlet: drag the two marks on the left edge to set where the water comes in",
+                "listener: drag the + to move where you hear the stream from",
+            ):
+                dpg.add_text(hint, color=(120, 120, 120))
+            dpg.add_image("picture", width=VIEW_W, height=self.view_h, tag="river",
+                          uv_max=(1, self.shown / self.picture.shape[0]))
+            # The line under the slice, with a grip in the middle: drag it to make the
+            # slice taller or shorter.
+            with dpg.drawlist(width=VIEW_W, height=DIVIDER_H, tag="divider"):
+                mid = DIVIDER_H / 2
+                dpg.draw_line((0, mid), (VIEW_W, mid), color=DIVIDER_COLOURS[0], tag="divider line")
+                for k in (-1, 0, 1):
+                    dpg.draw_circle((VIEW_W / 2 + 9 * k, mid), 2, color=DIVIDER_COLOURS[0],
+                                    fill=DIVIDER_COLOURS[0], tag=f"divider dot {k}")
             with dpg.group(horizontal=True):
-                with dpg.child_window(width=430, height=395, border=False):
+                with dpg.child_window(width=430, height=330, border=False):
                     self.sliders.build()
                     dpg.add_text("", tag="readout")
                 with dpg.group():
@@ -124,7 +143,7 @@ class App:
         x0, y0 = dpg.get_item_rect_min("river")
         return (
             (mx - x0) / VIEW_W * self.river.length,
-            (1 - (my - y0) / self.view_h) * self.river.height,
+            (1 - (my - y0) / self.view_h) * self.river.view_height,
         )
 
     def handle_mouse(self):
@@ -132,34 +151,72 @@ class App:
         down = dpg.is_mouse_button_down(dpg.mvMouseButton_Left)
         right = dpg.is_mouse_button_down(dpg.mvMouseButton_Right)
         rocks = self.rocks
+        # The line under the slice: drag it to make the slice taller or shorter.
+        mx, my = dpg.get_mouse_pos(local=False)
+        x0, y0 = dpg.get_item_rect_min("river")
+        dx0, dy0 = dpg.get_item_rect_min("divider")
+        over = -2 <= my - dy0 <= DIVIDER_H + 2 and 0 <= mx - dx0 <= VIEW_W
+        if down and not self.was_down and over:
+            self.resizing = True
+        lit = bool(self.resizing or (over and not down))
+        if lit != self.divider_lit:
+            self.divider_lit = lit
+            dpg.configure_item("divider line", color=DIVIDER_COLOURS[lit])
+            for k in (-1, 0, 1):
+                dpg.configure_item(f"divider dot {k}", color=DIVIDER_COLOURS[lit], fill=DIVIDER_COLOURS[lit])
+        if self.resizing:
+            if down:
+                self.set_view((my - y0) / VIEW_W * self.river.length)
+            self.resizing = down
+            self.was_down = down
+            return
         if down and not self.was_down and at is not None:
             lx, lz = self.listener()
-            self.moving_listener = abs(at[0] - lx) < 0.03 and abs(at[1] - lz) < 0.03
+            self.moving_listener = abs(at[0] - lx) < GRAB and abs(at[1] - lz) < GRAB
+            if not self.moving_listener and at[0] < GRAB:
+                reach = [abs(at[1] - z) for z in self.river.inflow()]
+                if min(reach) < GRAB:
+                    self.moving_inflow = int(np.argmin(reach))
         if self.moving_listener:
             if down and at is not None:
                 self.place_listener(*at)
             self.moving_listener = down
+        elif self.moving_inflow is not None:
+            if down and at is not None:
+                self.place_inflow(self.moving_inflow, at[1])
+            if not down:
+                self.moving_inflow = None
         elif at is not None:
-            cell = (int(at[0] / self.river.dx), int(at[1] / self.river.dx))
             under = rocks.rock_at(*at)
             remove = dpg.is_mouse_button_double_clicked(dpg.mvMouseButton_Left) or (
                 right and not self.was_right
             )
             if remove and under is not None and not rocks.painting:
+                self.let_go()
                 rocks.remove(under)
-                self.grabbed = None
             elif down and not self.was_down and under is not None:
-                column, row = rocks.corner(under)
-                self.grabbed = (under, cell[0] - column, cell[1] - row)
+                x, z = rocks.position(under)
+                self.grabbed = (rocks.rocks[under], at[0] - x, at[1] - z)
+                rocks.hold(under)
             elif down and self.grabbed is not None:
-                k, di, dj = self.grabbed
-                rocks.move(k, cell[0] - di, cell[1] - dj)
+                rock, ox, oz = self.grabbed
+                if rock in rocks.rocks:
+                    rocks.move(rocks.rocks.index(rock), at[0] - ox, at[1] - oz)
+                else:  # it broke up or wore away while held
+                    self.grabbed = None
             elif down and (rocks.painting or not self.was_down):
                 rocks.paint(at[0], at[1], self.params["brush"] / 100)
         if not down:
-            self.grabbed = None
+            self.let_go()
             rocks.finish_stroke()
         self.was_down, self.was_right = down, right
+
+    def let_go(self):
+        if self.grabbed is not None:
+            rock = self.grabbed[0]
+            if rock in self.rocks.rocks:
+                self.rocks.hold(self.rocks.rocks.index(rock), False)
+            self.grabbed = None
 
     # ---- each frame ----
 
@@ -169,39 +226,84 @@ class App:
         elapsed = min(now - self.last, 0.25)
         self.last = now
         self.owed += elapsed
+        # Usually four steps a frame. When frames run long, take a few more and then
+        # longer ones, rather than ever more steps: that would only make frames longer.
         steps = min(int(self.owed / STEP), MAX_STEPS)
+        dt = min(self.owed / steps, MAX_STEP) if steps else 0.0
         for _ in range(steps):
-            self.river.step(STEP)
-        self.owed -= steps * STEP
-        if self.owed > STEP:  # fell behind; let the water run slow rather than catch up
+            self.river.step(dt)
+        self.owed -= steps * dt
+        if self.owed > STEP:  # still behind; let the water run slow rather than catch up
             self.owed = 0.0
         if elapsed > 0:
-            self.pace += (steps * STEP / elapsed - self.pace) * 0.05
+            self.pace += (steps * dt / elapsed - self.pace) * 0.05
         self.frame += 1
         if self.river.eroding and self.frame % ERODE_EVERY == 0:
             self.rocks.erode()
         if steps:
+            self.hear_from_listener()
             scene, bubbles = self.coupling.update()
             self.engine.send(scene=scene, bubbles=bubbles, gain=self.params["gain"])
+            self.rocks.step(steps * dt, self.coupling.kind)
 
-    def water_level(self, x):
-        """Height the listener's height is measured from: the water, if it lay evenly."""
-        return self.river.bed_height(x) + self.river.water_depth
+    def set_view(self, height):
+        """Make the slice this tall, m, and the window to fit."""
+        river = self.river
+        if not river.set_view(min(max(height, VIEW_HEIGHTS[0]), VIEW_HEIGHTS[1])):
+            return
+        self.rocks.reframe()
+        self.shown = river.view_nz * RENDER_SCALE
+        self.view_h = round(VIEW_W * river.view_nz / river.nx)
+        dpg.configure_item("river", height=self.view_h, uv_max=(1, self.shown / self.picture.shape[0]))
+        dpg.set_viewport_height(self.view_h + PANEL_H)
+
+    def place_inflow(self, mark, z):
+        """Move the bottom (0) or top (1) of the inflow pipe to height z. The other end
+        stays put, and the two cannot cross."""
+        river = self.river
+        low, high = river.inflow()
+        gap = 2 * river.dx
+        if mark == 0:
+            river.set_inflow(min(z, high - gap), high)
+        else:
+            river.set_inflow(low, max(z, low + gap))
+
+    def mark_inflow(self):
+        """Draw a half-dot on the left edge at the bottom and at the top of the inflow."""
+        scale = RENDER_SCALE / self.river.dx  # pixels per metre
+        r = 3
+        dz, dx = np.mgrid[-r : r + 1, 0 : r + 1]
+        dot = dx**2 + dz**2 <= r * r
+        for z in self.river.inflow():
+            row = min(max(self.shown - 1 - int(z * scale), r), self.shown - 1 - r)
+            self.picture[row - r : row + r + 1, : r + 1, :3][dot] = (1.0, 0.85, 0.3)
 
     def listener(self):
         """Where the listener is in the slice, metres from its bottom-left corner.
         (They also stand LISTENER_DISTANCE toward you, out of the picture.)"""
-        x = self.river.length / 2 + self.coupling.along
-        return x, self.water_level(x) + self.coupling.height
+        return self.listener_at
 
     def place_listener(self, x, z):
-        x = min(max(x, 0.0), self.river.length)
-        self.coupling.along = x - self.river.length / 2
-        self.coupling.height = max(z - self.water_level(x), 0.02)  # it stays above water
+        """They can go anywhere in the picture above the bed."""
+        river = self.river
+        x = min(max(x, 0.0), river.length)
+        self.listener_at = (x, min(max(z, river.bed_height(x) + 0.02), river.view_height))
+
+    def hear_from_listener(self):
+        """Tell the synth where the listener is, as it wants it: how far along the
+        stream, and how high above the water there. The synth has no notion of
+        listening from under water, so below the surface counts as just above it."""
+        river = self.river
+        self.place_listener(*self.listener_at)  # the bed may have moved under them
+        x, z = self.listener_at
+        stretch = min(int(x / river.length * river.bins), river.bins - 1)
+        surface = river.bed_height(x) + self.coupling.water[stretch]
+        self.coupling.along = x - river.length / 2
+        self.coupling.height = max(round(z - surface, 2), 0.02)
 
     def mark_listener(self):
         """Draw a cross at the listener."""
-        rows, columns = self.picture.shape[:2]
+        rows, columns = self.shown, self.picture.shape[1]
         scale = RENDER_SCALE / self.river.dx  # pixels per metre
         x, z = self.listener()
         col = min(max(int(x * scale), 4), columns - 5)
@@ -213,8 +315,9 @@ class App:
     def update(self):
         self.handle_mouse()
         self.advance()
-        self.picture[..., :3] = self.river.draw()
+        self.picture[: self.shown, :, :3] = self.river.draw()
         self.mark_listener()
+        self.mark_inflow()
         dpg.set_value("picture", self.picture)
         e = self.engine
         e.poll()
@@ -222,12 +325,49 @@ class App:
         spl = 10 * np.log10(max(e.mean_square, 1e-20) / P_REF**2)
         dpg.set_value(
             "readout",
-            f"{spl:5.1f} dB SPL at the listener\n"
-            f"air entrained {self.coupling.air_flux * 1e6:,.0f} mL/s\n"
-            f"{e.bubble_rate:,.0f} bubbles per second, {e.voices} ringing individually\n"
-            f"water at {self.pace:.2f}x real time   synth load {e.load * 100:.0f}%\n"
-            f"audio underruns {e.underruns}",
+            f"{spl:.1f} dB SPL at the listener\n"
+            f"{self.coupling.air_flux * 1e6:,.0f} mL/s of air entrained\n"
+            f"{e.bubble_rate:,.0f} bubbles per second\n"
+            f"{e.voices} bubbles ringing individually\n"
+            f"{self.pace:.2f}x real time for the water\n"
+            f"{e.load * 100:.0f}% synth load\n"
+            f"{e.underruns} audio underruns",
         )
+
+
+def hush_glfw():
+    """On some Macs the window library prints "Glfw Error 65544: Cocoa: Cannot query
+    workarea without screen" every frame, though nothing is wrong. Pass everything else
+    written to stderr through and drop those lines."""
+    sys.stderr.flush()
+    real = os.dup(2)
+    read, write = os.pipe()
+    os.dup2(write, 2)
+    os.close(write)
+
+    def forward(chunk):
+        keep = [line for line in chunk.splitlines(keepends=True) if b"Glfw Error 65544" not in line]
+        os.write(real, b"".join(keep))
+
+    def pump():
+        pending = b""
+        while chunk := os.read(read, 65536):
+            *lines, pending = (pending + chunk).split(b"\n")
+            if lines:
+                forward(b"\n".join(lines) + b"\n")
+
+    threading.Thread(target=pump, daemon=True).start()
+
+    def restore():  # so that a traceback on the way out is not lost in the pipe
+        sys.stderr.flush()
+        os.dup2(real, 2)
+        os.set_blocking(read, False)
+        try:
+            forward(os.read(read, 1 << 20))
+        except BlockingIOError:
+            pass
+
+    atexit.register(restore)
 
 
 def main():
@@ -238,16 +378,21 @@ def main():
     args = parser.parse_args()
 
     app = App(arch=args.arch)
-    dpg.create_context()
-    app.build()
-    dpg.create_viewport(title="ebb", width=VIEW_W + 30, height=app.view_h + 495)
-    dpg.setup_dearpygui()
-    dpg.show_viewport()
-    dpg.set_primary_window("main", True)
-    app.engine.start(mute=args.mute)
+    app.engine.start(mute=args.mute)  # before the hush, so its process keeps the real stderr
+    hush_glfw()
     try:
+        dpg.create_context()
+        # Sliders and buttons act here, between frames. Left to itself the window runs
+        # them on a thread of its own, where they would change the rocks mid-step.
+        dpg.configure_app(manual_callback_management=True)
+        app.build()
+        dpg.create_viewport(title="ebb", width=VIEW_W + 30, height=app.view_h + PANEL_H)
+        dpg.setup_dearpygui()
+        dpg.show_viewport()
+        dpg.set_primary_window("main", True)
         frame = 0
         while dpg.is_dearpygui_running() and (args.frames is None or frame < args.frames):
+            dpg.run_callbacks(dpg.get_callback_queue() or [])
             app.update()
             dpg.render_dearpygui_frame()
             frame += 1

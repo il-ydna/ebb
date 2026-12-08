@@ -22,12 +22,17 @@ python3 -m venv .venv
 .venv/bin/python -m pytest
 ```
 
+In the river window: drag to draw a rock, drag a rock to move it, double-click it to
+remove it. Drag the + to move the listener, the two marks on the left edge to set where
+the water comes in, and the line under the picture to make the slice taller.
+
 The water runs on the GPU by default (`--arch cpu` or `EBB_ARCH=cpu` to change that).
 
 ## Layout
 
 - `ebb/sim.py`: `River`, a 2D incompressible fluid (particles on a grid) in real units.
-- `ebb/rocks.py`: the rocks, as free-form shapes that can be painted, moved and worn away.
+- `ebb/rocks.py`: the rocks, as free-form shapes that can be painted, moved, worn away,
+  and (with physics on) pushed around by the water as rigid bodies.
 - `ebb/coupling.py`: turns the river's state into air-entraining `Emitter`s and
   individual bubbles for the synth.
 - `ebb/physics.py`: bubble acoustics (pitch, damping, size distribution, path to the air).

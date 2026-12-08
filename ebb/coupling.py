@@ -44,21 +44,21 @@ class Coupling:
         self._age = np.zeros((river.nx, river.nz), dtype=int)  # frames each pocket cell has been sealed
         self._quiet = np.zeros((river.nx, river.nz), dtype=int)  # frames until a spot may ring again
         self.air_flux = 0.0  # m^3/s over the whole slice, for display
+        self.water = np.zeros(river.bins)  # depth of water in each stretch of stream, m
         self.pockets = 0  # pockets closed in the last update
 
     def update(self):
         """Call once per display frame. Returns (Scene, bubbles); bubbles is None or a
         dict of arrays for BubbleSynth.add_bubbles."""
-        river = self.river
-        kind = river.cells()
-        return self._scene(kind), self._pockets(kind)
+        self.kind = self.river.cells()  # kept for whoever else needs this frame's grid
+        return self._scene(self.kind), self._pockets(self.kind)
 
     def _scene(self, kind):
         river = self.river
         air, dissipation, sink = river.read_bins()
         self.air_flux = float(air.sum())
         columns = (kind == FLUID).sum(axis=1) * river.dx  # water depth per column, m
-        water = columns.reshape(river.bins, -1).mean(axis=1)
+        water = self.water = columns.reshape(river.bins, -1).mean(axis=1)
 
         # Rounded so that a stretch's settings repeat from frame to frame and the synth
         # can reuse its tables; flux is the only thing that changes continuously.
