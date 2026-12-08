@@ -7,16 +7,24 @@ from scipy import ndimage, signal
 from ebb.audio import Engine
 from ebb.coupling import Coupling
 from ebb.physics import minnaert_freq
-from ebb.rocks import DEFAULT_ROCKS, Rocks
+from ebb.rocks import Rocks
 from ebb.sim import AIR, ERODE_TIME, FLUID, SOLID, River
 from ebb.synth import BubbleSynth, Emitter, Scene
 
 DT = 1 / 240
 
+ROCKS = [(0.45, -0.01, 0.06), (1.15, 0.0, 0.05), (1.6, -0.01, 0.04)]  # x, lift, radius; m
+
 
 @pytest.fixture(scope="module")
 def river():
-    return River(arch="cpu")
+    # Half the size the app runs at: the sizes and speeds below were written for it,
+    # and nothing in the water depends on which size it is.
+    river = River(length=2.0, height=0.5, headroom=0.125, dx=0.00625, arch="cpu")
+    river.inflow_speed = 0.5
+    river.inflow_depth = 0.08
+    river.reset()
+    return river
 
 
 def run(river, seconds):
@@ -186,7 +194,7 @@ def test_a_wall_just_inside_the_inflow_sends_the_water_up_and_over_it(river):
 
 
 def test_water_over_rocks_entrains_air_where_it_breaks(river):
-    rocks = set_up(river, grade=0.02, speed=0.5, depth=0.08, rocks=DEFAULT_ROCKS)
+    rocks = set_up(river, grade=0.02, speed=0.5, depth=0.08, rocks=ROCKS)
     coupling = Coupling(river)
     run(river, 4.0)
     coupling.update()

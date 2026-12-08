@@ -25,9 +25,9 @@ STEP = 1 / 240  # s of water per sim step, when frames keep up
 MAX_STEPS = 5  # per frame
 MAX_STEP = 1 / 140  # s; the longest step the water stays well-behaved with
 ERODE_EVERY = 12  # frames between taking worn-off rock away
-LISTENER_DISTANCE = 0.3  # m from the slice toward the viewer, which the picture cannot show
-GRAB = 0.03  # m; how near the cursor must be to pick up the listener or an inflow mark
-VIEW_HEIGHTS = (0.4, 1.0)  # m; how short and how tall the slice can be dragged
+LISTENER_DISTANCE = 0.6  # m from the slice toward the viewer, which the picture cannot show
+GRAB = 0.06  # m; how near the cursor must be to pick up the listener or an inflow mark
+VIEW_HEIGHTS = (0.8, 2.0)  # m; how short and how tall the slice can be dragged
 PANEL_H = 495  # pixels of window below and around the slice, as it opens
 PANEL_MIN = 150  # pixels of controls the slice always leaves showing under it
 DIVIDER_H = 11  # pixels; the strip under the slice that resizes it
@@ -36,8 +36,8 @@ DIVIDER_COLOURS = ((90, 90, 90), (200, 200, 200))  # at rest, and under the curs
 SLIDERS = [
     ("", [
         ("slope", "bed slope", 0, 15, False, "{:.1f} %"),
-        ("speed", "inflow speed", 0.1, 2, False, "{:.2f} m/s"),
-        ("brush", "rock brush size", 1, 8, False, "{:.1f} cm"),
+        ("speed", "inflow speed", 0.1, 3, False, "{:.2f} m/s"),
+        ("brush", "rock brush size", 2, 16, False, "{:.1f} cm"),
         ("erosion", "erosion rate", 0.1, 20, True, "{:.2g}x"),
         ("gain", "volume", -40, 30, False, "{:+.0f} dB"),
     ]),
@@ -47,12 +47,12 @@ SLIDERS = [
 class App:
     def __init__(self, arch=None):
         # Slope in percent, brush radius in centimetres, the rest SI.
-        self.params = dict(slope=2.0, speed=0.5, brush=3.0, erosion=1.0, gain=-2.0)
+        self.params = dict(slope=2.0, speed=0.7, brush=6.0, erosion=1.0, gain=-10.0)
         self.river = River(arch=arch, max_height=VIEW_HEIGHTS[1])
         self.rocks = Rocks(self.river)
         # The listener stands at the near edge of the slice; drag the + to move them.
-        self.coupling = Coupling(self.river, distance=LISTENER_DISTANCE, height=0.3)
-        self.listener_at = (self.river.length / 2, 0.4)  # in the slice, m from its bottom-left
+        self.coupling = Coupling(self.river, distance=LISTENER_DISTANCE, height=0.6)
+        self.listener_at = (self.river.length / 2, 0.8)  # in the slice, m from its bottom-left
         self.apply_params()
         self.rocks.set_circles(DEFAULT_ROCKS)
         self.river.reset()
@@ -305,7 +305,7 @@ class App:
         """They can go anywhere in the picture above the bed."""
         river = self.river
         x = min(max(x, 0.0), river.length)
-        self.listener_at = (x, min(max(z, river.bed_height(x) + 0.02), river.view_height))
+        self.listener_at = (x, min(max(z, river.bed_height(x) + 0.04), river.view_height))
 
     def hear_from_listener(self):
         """Tell the synth where the listener is, as it wants it: how far along the

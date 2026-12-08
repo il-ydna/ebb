@@ -14,7 +14,8 @@ from scipy import ndimage
 from .sim import FLUID, G, MAX_BODIES, RHO
 
 # x, height of the centre above the bed, radius; metres
-DEFAULT_ROCKS = [(0.45, -0.01, 0.06), (1.15, 0.0, 0.05), (1.6, -0.01, 0.04)]
+# The first is big enough to dam the stream: water backs up behind it and plunges over.
+DEFAULT_ROCKS = [(1.4, -0.04, 0.26), (2.6, -0.02, 0.1), (3.3, -0.02, 0.08)]
 
 ROCK_DENSITY = 2650.0  # kg/m^3
 FRICTION = 0.8
@@ -32,7 +33,7 @@ SPIN_DRAG = 2.0  # 1/s, for a rock wholly under water: the water's resistance to
 # the rock's half-thickness (see Rock.girth), so it holds a round rock in place but
 # barely props up a thin one standing on end.
 ROLLING_RESISTANCE = 0.5
-MAX_SPEED = 3.0  # m/s
+MAX_SPEED = 4.5  # m/s
 
 
 @dataclass(eq=False)  # two rocks are the same only if they are the same rock

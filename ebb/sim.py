@@ -32,7 +32,7 @@ RENDER_SCALE = 2  # image pixels per cell
 # Both constants are tuned by ear, not measured.
 K_TURB = 0.5
 C_AIR = 0.005
-THICKNESS = 0.3  # m, how far the slice extends toward the viewer
+THICKNESS = 0.6  # m, how far the slice extends toward the viewer
 
 # Erosion is a time-lapse: at a rate of 1, water passing at 1 m/s wears away one cell of
 # rock in this many seconds. Wear goes as speed squared, like the drag on the surface.
@@ -52,7 +52,7 @@ def start(arch=None):
 
 @ti.data_oriented
 class River:
-    def __init__(self, length=2.0, height=0.5, headroom=0.125, dx=0.00625, bins=16, arch=None,
+    def __init__(self, length=4.0, height=1.0, headroom=0.25, dx=0.0125, bins=16, arch=None,
                  max_height=None):
         start(arch)
         self.dx = dx
@@ -110,11 +110,11 @@ class River:
         self.splat = ti.Vector.field(2, float, (nx * RENDER_SCALE, self.max_view_nz * RENDER_SCALE))
 
         self.grade = 0.02  # bed drop per metre run
-        self.inflow_speed = 0.5  # m/s
+        self.inflow_speed = 0.7  # m/s
         # The inflow is a pipe in the left wall: its bottom this far above the bed, and
         # this deep. With the speed, the depth sets how much water comes in.
         self.inflow_lift = 0.0  # m
-        self.inflow_depth = 0.08  # m
+        self.inflow_depth = 0.16  # m
         self._owed = 0.0  # fraction of a particle the inflow has yet to let in
         self.time = 0.0
         self.eroding = False

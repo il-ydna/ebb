@@ -36,10 +36,11 @@ class Coupling:
         self.height = height
         self.eps = eps  # fractional radius excitation of a new bubble
         # Largest bubble radius on each route, m. Fine bubbles are ones the sim cannot
-        # resolve (half a cell is the honest limit); pocket bubbles larger than a
-        # centimetre or two would in reality wobble apart before ringing as one.
-        self.fine_cap = 0.008
-        self.pocket_cap = 0.015
+        # resolve; pocket bubbles larger than a few centimetres would in reality wobble
+        # apart before ringing as one. These two set how deep the stream can sound:
+        # 15 mm rings near 220 Hz and 30 mm near 110 Hz.
+        self.fine_cap = 0.015
+        self.pocket_cap = 0.03
         self.rng = np.random.default_rng(11)
         self._age = np.zeros((river.nx, river.nz), dtype=int)  # frames each pocket cell has been sealed
         self._quiet = np.zeros((river.nx, river.nz), dtype=int)  # frames until a spot may ring again
@@ -63,7 +64,7 @@ class Coupling:
         # Rounded so that a stretch's settings repeat from frame to frame and the synth
         # can reuse its tables; flux is the only thing that changes continuously.
         dissipation = 2.0 ** _steps(np.log2(np.clip(dissipation, 0.1, 300)), 1)
-        reach = np.clip(_steps(0.5 * water, 0.02), 0.02, 0.16)
+        reach = np.clip(_steps(0.5 * water, 0.02), 0.02, 0.32)
         rise = np.clip(_steps(BUBBLE_RISE + sink, 0.1), -0.3, 0.5)
         centre = (np.arange(river.bins) + 0.5) * river.length / river.bins - river.length / 2
         emitters = tuple(

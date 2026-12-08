@@ -24,7 +24,7 @@ FRAME = FS // 60  # audio samples per sim frame
 STEPS = 4  # sim steps per frame
 
 
-def bake(seconds, slope=0.02, depth=0.08, speed=0.5, rocks=DEFAULT_ROCKS, settle=4.0,
+def bake(seconds, slope=0.02, depth=0.16, speed=0.7, rocks=DEFAULT_ROCKS, settle=4.0,
          gain_db=20.0, arch=None):
     river = River(arch=arch)
     river.inflow_depth = depth
@@ -111,8 +111,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--seconds", type=float, default=12.0)
     parser.add_argument("--slope", type=float, default=0.02, help="bed drop per metre")
-    parser.add_argument("--depth", type=float, default=0.08, help="depth of the inflow in m")
-    parser.add_argument("--speed", type=float, default=0.5, help="inflow speed, m/s")
+    parser.add_argument("--depth", type=float, default=0.16, help="depth of the inflow in m")
+    parser.add_argument("--speed", type=float, default=0.7, help="inflow speed, m/s")
     parser.add_argument("--gain", type=float, default=20.0, help="playback gain, dB")
     parser.add_argument("--out", default="out/river")
     parser.add_argument("--arch", choices=["gpu", "cpu"])
